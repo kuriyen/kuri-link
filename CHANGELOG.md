@@ -50,6 +50,9 @@ depend on a tag.
 
 - `kuri-link-echo-server` exits with an error, too, when its endpoint closes
   by itself.
+- The example app's integration test waits 60 seconds for pairing on iOS,
+  where the first pairing waits on the local network prompt, and a wait that
+  times out says what the app shows instead, such as a pairing error.
 
 ### Documentation
 
@@ -59,6 +62,10 @@ depend on a tag.
   under a supervisor that starts it again a few seconds later, without
   giving up, since a gateway started while its address is still gone exits
   at once: with systemd, `Restart=on-failure` and `RestartSec=5s`.
+- The example app's README covers an iPhone: the local network prompt, a free
+  personal team's 7 days and the device's trust in it, signing outside the
+  desktop session, `--no-uninstall` for the test, and copying the Measure log
+  out with `devicectl`.
 
 ## 0.3.2 — 2026-10-25
 

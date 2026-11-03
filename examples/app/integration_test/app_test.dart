@@ -45,7 +45,15 @@ Future<void> waitFor(
     if (finder.evaluate().isNotEmpty) return;
     await Future<void>.delayed(const Duration(milliseconds: 100));
   }
-  throw TestFailure('timed out waiting for $finder');
+  // Say what the app shows instead, such as an error under the ticket.
+  final shown = find
+      .byType(Text)
+      .evaluate()
+      .map((e) => (e.widget as Text).data)
+      .whereType<String>()
+      .where((text) => text.isNotEmpty)
+      .join(' | ');
+  throw TestFailure('timed out waiting for $finder; on screen: $shown');
 }
 
 final screenshots = Platform.environment['KURI_LINK_SCREENSHOTS'];
@@ -134,7 +142,13 @@ void main() {
     } else {
       await tester.enterText(find.byKey(const Key('ticket')), ticket);
       await tester.tap(find.widgetWithText(FilledButton, 'Pair'));
-      await waitFor(tester, find.text('Back end: remote, over iroh'));
+      // iOS asks once whether the app may reach the local network, and holds
+      // its packets until someone answers: leave time for that.
+      await waitFor(
+        tester,
+        find.text('Back end: remote, over iroh'),
+        seconds: Platform.isIOS ? 60 : 10,
+      );
     }
     final remote = await pressAll(tester);
     await screenshot(tester, 'remote');

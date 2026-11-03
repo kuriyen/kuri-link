@@ -89,6 +89,20 @@ local network. iOS lets an app send multicast only with an entitlement Apple
 grants on request, so on iOS the app does not look its back end up by mDNS; at
 home it reaches the back end at the address it kept.
 
+On a device, the app's first packet to an address on the local network makes
+iOS ask whether it may reach the local network, and until someone answers,
+iOS drops its packets to that network without an error: pairing with a back
+end at home then times out. The answer stays with the app until it is
+uninstalled; if pairing at home times out, look under Settings > Privacy &
+Security > Local Network.
+
+An app signed by a free Apple account's personal team runs for 7 days, and the
+device trusts its developer only while one of the developer's apps is
+installed: uninstalling the last one means trusting it again, under Settings >
+General > VPN & Device Management. Signing needs the login keychain unlocked,
+as it is in the Mac's desktop session but not over ssh, where `codesign` fails
+with `errSecInternalComponent`.
+
 ## Pair by QR code
 
 On a terminal, the server draws its ticket as a QR code below the line of
@@ -138,6 +152,16 @@ read without root, and in its support directory elsewhere:
 adb pull /sdcard/Android/data/io.github.kuriyen.kuri_link_example/files/ .
 ```
 
+On an iPhone, a build signed for development, release builds included, lets
+the Mac copy it out:
+
+```sh
+xcrun devicectl device copy from --device <device> \
+    --domain-type appDataContainer \
+    --domain-identifier io.github.kuriyen.kuriLinkExample \
+    --source "Library/Application Support/<log>.csv" --destination .
+```
+
 ## Where the app keeps things
 
 The device key and the paired address live in the app's support directory:
@@ -170,6 +194,12 @@ flutter test integration_test -d <device> --dart-define=KURI_LINK_TICKET=$(head 
 On the emulator this pairs over the emulator's network with the server on its
 host; a stopped server makes the test fail. The iOS simulator shares the Mac's
 network, so there the server can stay on loopback, as for macOS above.
+
+On an iPhone, start the server without `--bind`, so that the phone can reach
+it over the WiFi, and add `--no-uninstall`: `flutter test` uninstalls the app
+when it finishes, and with a free personal team the device's trust in the
+developer goes with it. On iOS the test waits 60 seconds for pairing, to leave
+time for the local network prompt.
 
 To test the path through a relay, bind the server to the host's loopback,
 which the emulator cannot reach, and run a relay on an address it can, here
