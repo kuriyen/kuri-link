@@ -24,6 +24,18 @@ depend on a tag.
 
 ### `kuri-link`
 
+- **Fixed: the first request after an app came back from the background
+  waited 8 seconds, then failed.** While the system had the app suspended,
+  its connection went quiet, and the back end gave it up after QUIC's
+  30-second idle timeout. On waking, the datagrams that had waited in the
+  app's socket looked like signs of life, so the request went out on the dead
+  connection and failed only after 8 seconds of silence. Now a client looks
+  at its connection every 5 seconds, and before a request dials again if the
+  connection has heard nothing from its peer for 15 seconds, by the wall
+  clock as well as the monotonic one, which stops while some devices sleep.
+  On an iPhone back from 5 minutes in the background, the first request took
+  9.0 seconds and failed; now it is answered in 31 ms over a new direct
+  connection, as it is after 30 seconds away.
 - **Fixed: a back end whose WiFi came back took up to 30 seconds more to
   register.** While its network was down, each try to reach the gateway
   failed and doubled the wait before the next, up to 30 seconds, and the

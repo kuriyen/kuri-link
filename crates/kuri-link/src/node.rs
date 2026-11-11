@@ -2,7 +2,7 @@
 
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
-use std::time::Duration;
+use std::time::{Duration, Instant, SystemTime};
 
 use ciborium::Value;
 use iroh::endpoint::{
@@ -80,6 +80,22 @@ const SILENCE: Duration = Duration::from_secs(8);
 /// The code a client closes a connection with once its peer went silent
 /// during a request.
 const SILENT: u32 = 4;
+
+/// How long a connection may go without a word from its peer before a new
+/// request stops trusting it and dials again. A peer that is there is heard
+/// at least every five seconds (iroh's keep-alive), so this is three of those
+/// missed: the peer is gone, or this device was not running to hear it, as
+/// when the system suspended an app in the background or the device slept.
+/// The peer gives such a connection up after QUIC's 30-second idle timeout,
+/// and a request on it would wait out [`SILENCE`] before failing.
+const STALE: Duration = Duration::from_secs(15);
+
+/// How often a client looks at its connection for datagrams from the peer.
+const LOOK: Duration = Duration::from_secs(5);
+
+/// The code a client closes a connection with when it heard nothing on it
+/// for [`STALE`] and dials again.
+const STALE_CODE: u32 = 5;
 
 /// Which relays a node may use when no direct path exists.
 ///
@@ -674,22 +690,28 @@ impl Node {
     ///
     /// If the connection is lost later, say while a phone is out of signal
     /// for longer than QUIC's idle timeout, the client dials again the same
-    /// way before its next request.
+    /// way before its next request. So it does once the connection has heard
+    /// nothing from the peer for 15 seconds, as after the system suspended
+    /// the app in the background or the device slept: the peer has given it
+    /// up by then, while this side cannot tell until a request goes unheard.
     pub async fn connect(&self, addr: impl Into<PeerAddr>, app: &str) -> Result<Client, Error> {
         let addr = addr.into();
         let conn = dial(&self.endpoint, &addr, app, self.waker.as_deref()).await?;
+        let remote = Arc::new(Remote {
+            endpoint: self.endpoint.clone(),
+            id: addr.id,
+            addr: watch::Sender::new(addr),
+            app: app.to_owned(),
+            waker: self.waker.clone(),
+            max_frame: self.max_frame,
+            hearing: Mutex::new(Hearing::new(conn.stats().udp_rx.datagrams, now())),
+            conn: Mutex::new(conn),
+            dialing: tokio::sync::Mutex::new(()),
+            following: Mutex::new(None),
+        });
+        tokio::spawn(look_at(Arc::downgrade(&remote)));
         Ok(Client {
-            inner: Inner::Remote(Arc::new(Remote {
-                endpoint: self.endpoint.clone(),
-                id: addr.id,
-                addr: watch::Sender::new(addr),
-                app: app.to_owned(),
-                waker: self.waker.clone(),
-                max_frame: self.max_frame,
-                conn: Mutex::new(conn),
-                dialing: tokio::sync::Mutex::new(()),
-                following: Mutex::new(None),
-            })),
+            inner: Inner::Remote(remote),
             credential: None,
         })
     }
@@ -867,6 +889,8 @@ struct Remote {
     app: String,
     waker: Option<Arc<dyn Waker>>,
     max_frame: usize,
+    /// When `conn` last heard from the peer.
+    hearing: Mutex<Hearing>,
     conn: Mutex<Connection>,
     /// Held while dialing, so that requests which find the connection lost
     /// at the same time dial once between them.
@@ -885,12 +909,21 @@ impl Remote {
     }
 
     /// The connection for a new request, dialing again first if the last one
-    /// was lost. A request already under way when its connection is lost
-    /// fails instead of being sent again, since it may have taken effect.
+    /// was lost, or heard nothing from the peer for [`STALE`]. A request
+    /// already under way when its connection is lost fails instead of being
+    /// sent again, since it may have taken effect.
     async fn connection(&self) -> Result<Connection, WireError> {
         let conn = self.current();
         if conn.close_reason().is_none() {
-            return Ok(conn);
+            if lock(&self.hearing).fresh(now()) {
+                return Ok(conn);
+            }
+            tracing::debug!(
+                peer = %self.id.fmt_short(),
+                "nothing heard on the connection for {} seconds, dialing again",
+                STALE.as_secs()
+            );
+            conn.close(VarInt::from_u32(STALE_CODE), b"heard nothing for a while");
         }
         let _dialing = self.dialing.lock().await;
         let conn = self.current();
@@ -902,11 +935,18 @@ impl Remote {
         let conn = dial(&self.endpoint, &addr, &self.app, self.waker.as_deref())
             .await
             .map_err(|e| WireError::Stream(e.to_string()))?;
+        *lock(&self.hearing) = Hearing::new(conn.stats().udp_rx.datagrams, now());
         *self
             .conn
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = conn.clone();
         Ok(conn)
+    }
+
+    /// Looks at the connection for datagrams from the peer (see [`look_at`]).
+    fn look(&self) {
+        let rx = self.current().stats().udp_rx.datagrams;
+        lock(&self.hearing).look(rx, now());
     }
 
     /// Starts reading the peer's address updates on `conn`, unless they are
@@ -980,6 +1020,71 @@ async fn unless_silent<T>(
             )))
         }
     }
+}
+
+/// Looks at `remote`'s connection every [`LOOK`] for datagrams from its peer,
+/// for as long as the remote is in use.
+async fn look_at(remote: Weak<Remote>) {
+    loop {
+        tokio::time::sleep(LOOK).await;
+        let Some(remote) = remote.upgrade() else {
+            return;
+        };
+        remote.look();
+    }
+}
+
+/// When a connection last heard from its peer, by looking at it every
+/// [`LOOK`]. Times are kept on both clocks, since the monotonic one stops
+/// while some devices sleep.
+#[derive(Debug, Clone, Copy)]
+struct Hearing {
+    /// Datagrams received on the connection, at the last look.
+    rx: u64,
+    /// The last look.
+    looked: (Instant, SystemTime),
+    /// The last look that found new datagrams and came on time.
+    heard: (Instant, SystemTime),
+}
+
+impl Hearing {
+    /// A connection that has just heard from its peer: a new one.
+    fn new(rx: u64, now: (Instant, SystemTime)) -> Self {
+        Hearing {
+            rx,
+            looked: now,
+            heard: now,
+        }
+    }
+
+    /// Looks again, finding `rx` datagrams received. Datagrams that came
+    /// while the looks were late, as when the system suspended the app, do
+    /// not count as hearing from the peer: they may have waited in the socket
+    /// since before the peer gave the connection up.
+    fn look(&mut self, rx: u64, now: (Instant, SystemTime)) {
+        let on_time = since(self.looked, now) <= LOOK * 2;
+        if rx != self.rx && on_time {
+            self.heard = now;
+        }
+        self.rx = rx;
+        self.looked = now;
+    }
+
+    /// Whether a new request may trust the connection.
+    fn fresh(&self, now: (Instant, SystemTime)) -> bool {
+        since(self.heard, now) <= STALE
+    }
+}
+
+/// The time from `then` to `now`, the longer of the two clocks' answers.
+fn since(then: (Instant, SystemTime), now: (Instant, SystemTime)) -> Duration {
+    let monotonic = now.0.saturating_duration_since(then.0);
+    let wall = now.1.duration_since(then.1).unwrap_or_default();
+    monotonic.max(wall)
+}
+
+fn now() -> (Instant, SystemTime) {
+    (Instant::now(), SystemTime::now())
 }
 
 pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -1536,6 +1641,66 @@ pub(crate) fn fault_of(e: AppError) -> Fault {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `secs` after `start` on both clocks.
+    fn at(start: (Instant, SystemTime), secs: u64) -> (Instant, SystemTime) {
+        let d = Duration::from_secs(secs);
+        (start.0 + d, start.1 + d)
+    }
+
+    #[test]
+    fn a_connection_that_keeps_hearing_its_peer_stays_trusted() {
+        let start = now();
+        let mut hearing = Hearing::new(10, start);
+        for (i, secs) in (5..=60).step_by(5).enumerate() {
+            hearing.look(11 + i as u64, at(start, secs));
+        }
+        assert!(hearing.fresh(at(start, 61)));
+    }
+
+    #[test]
+    fn a_connection_that_hears_nothing_is_dialed_again() {
+        let start = now();
+        let mut hearing = Hearing::new(10, start);
+        for secs in (5..=20).step_by(5) {
+            hearing.look(10, at(start, secs));
+        }
+        assert!(hearing.fresh(at(start, 15)));
+        assert!(!hearing.fresh(at(start, 16)));
+    }
+
+    /// The app was suspended for five minutes: the datagrams found on waking
+    /// waited in the socket, and the peer gave the connection up meanwhile.
+    #[test]
+    fn datagrams_found_after_a_suspension_do_not_count() {
+        let start = now();
+        let mut hearing = Hearing::new(10, start);
+        hearing.look(11, at(start, 5));
+        hearing.look(14, at(start, 305));
+        assert!(!hearing.fresh(at(start, 305)));
+        // A request before the first look after waking finds it stale too.
+        let mut hearing = Hearing::new(10, start);
+        hearing.look(11, at(start, 5));
+        assert!(!hearing.fresh(at(start, 305)));
+        // From then on, datagrams count again.
+        hearing.look(14, at(start, 305));
+        hearing.look(15, at(start, 310));
+        assert!(hearing.fresh(at(start, 311)));
+    }
+
+    /// A device whose monotonic clock stopped while it slept: the wall clock
+    /// still tells how long it was away.
+    #[test]
+    fn a_device_that_slept_does_not_trust_the_connection() {
+        let start = now();
+        let mut hearing = Hearing::new(10, start);
+        hearing.look(11, at(start, 5));
+        let woke = (
+            start.0 + Duration::from_secs(6),
+            start.1 + Duration::from_secs(600),
+        );
+        assert!(!hearing.fresh(woke));
+    }
 
     #[tokio::test]
     async fn a_bind_address_is_the_only_socket() {
