@@ -1045,6 +1045,9 @@ struct Hearing {
     looked: (Instant, SystemTime),
     /// The last look that found new datagrams and came on time.
     heard: (Instant, SystemTime),
+    /// Two looks came more than [`STALE`] apart: nothing heard on the
+    /// connection counts from then on.
+    lost: bool,
 }
 
 impl Hearing {
@@ -1054,16 +1057,31 @@ impl Hearing {
             rx,
             looked: now,
             heard: now,
+            lost: false,
         }
     }
 
-    /// Looks again, finding `rx` datagrams received. Datagrams that came
-    /// while the looks were late, as when the system suspended the app, do
-    /// not count as hearing from the peer: they may have waited in the socket
-    /// since before the peer gave the connection up.
+    /// Looks again, finding `rx` datagrams received. Datagrams count as
+    /// hearing from the peer only when this look came on time.
+    ///
+    /// Looks more than [`STALE`] apart mean that nothing ran here meanwhile,
+    /// as when the system suspended the app. The peer may have given the
+    /// connection up in that time, and datagrams found afterwards may have
+    /// waited in the socket since before then, whether the first look on
+    /// waking finds them or a later one does. So the connection is not
+    /// trusted again. It is not closed here either: a reply to a request
+    /// sent before may still be waiting to be read. The next request dials
+    /// again ([`Remote::connection`]).
+    ///
+    /// Looks up to [`STALE`] apart do not lose the connection: the peer heard
+    /// this side's keep-alive every five seconds until then, so it has gone
+    /// at most 20 seconds without, short of the 30 it gives up after. What
+    /// such a late look finds does not count, but the next look's does.
     fn look(&mut self, rx: u64, now: (Instant, SystemTime)) {
-        let on_time = since(self.looked, now) <= LOOK * 2;
-        if rx != self.rx && on_time {
+        let gap = since(self.looked, now);
+        if gap > STALE {
+            self.lost = true;
+        } else if rx != self.rx && gap <= LOOK * 2 {
             self.heard = now;
         }
         self.rx = rx;
@@ -1072,7 +1090,7 @@ impl Hearing {
 
     /// Whether a new request may trust the connection.
     fn fresh(&self, now: (Instant, SystemTime)) -> bool {
-        since(self.heard, now) <= STALE
+        !self.lost && since(self.heard, now) <= STALE
     }
 }
 
@@ -1682,10 +1700,37 @@ mod tests {
         let mut hearing = Hearing::new(10, start);
         hearing.look(11, at(start, 5));
         assert!(!hearing.fresh(at(start, 305)));
-        // From then on, datagrams count again.
+        // Nor does what is heard from then on count: those datagrams too may
+        // have waited in the socket.
         hearing.look(14, at(start, 305));
         hearing.look(15, at(start, 310));
-        assert!(hearing.fresh(at(start, 311)));
+        assert!(!hearing.fresh(at(start, 311)));
+    }
+
+    /// Waking, the late look comes before the datagrams that waited in the
+    /// socket are counted, and the next one finds them.
+    #[test]
+    fn datagrams_counted_after_the_late_look_do_not_count_either() {
+        let start = now();
+        let mut hearing = Hearing::new(10, start);
+        hearing.look(11, at(start, 5));
+        hearing.look(11, at(start, 305));
+        hearing.look(14, at(start, 310));
+        assert!(!hearing.fresh(at(start, 311)));
+    }
+
+    /// The app was suspended for 12 seconds, less than [`STALE`]: the peer,
+    /// kept hearing from this side until then, still has the connection, and
+    /// what is heard after the late look counts.
+    #[test]
+    fn a_short_suspension_keeps_the_connection() {
+        let start = now();
+        let mut hearing = Hearing::new(10, start);
+        hearing.look(11, at(start, 5));
+        hearing.look(12, at(start, 17));
+        assert!(!hearing.fresh(at(start, 21)));
+        hearing.look(13, at(start, 22));
+        assert!(hearing.fresh(at(start, 23)));
     }
 
     /// A device whose monotonic clock stopped while it slept: the wall clock
