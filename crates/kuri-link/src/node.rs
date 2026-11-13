@@ -1806,8 +1806,15 @@ mod tests {
             let mut link = lock(&remote.link);
             assert_eq!(link.conn.stable_id(), new.stable_id());
             assert!(link.hearing.fresh(now()), "the new connection's hearing");
+            // The connection may take in a datagram between two readings of
+            // its count, so the look's reading lies between the two.
+            let before = new.stats().udp_rx.datagrams;
             link.look(now());
-            assert_eq!(link.hearing.rx, new.stats().udp_rx.datagrams);
+            let after = new.stats().udp_rx.datagrams;
+            assert!(
+                (before..=after).contains(&link.hearing.rx),
+                "looked at the new connection"
+            );
         }
         assert_eq!(client.call("echo", hi.clone()).await.unwrap(), hi);
 
