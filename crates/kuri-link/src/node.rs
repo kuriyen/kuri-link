@@ -704,8 +704,7 @@ impl Node {
             app: app.to_owned(),
             waker: self.waker.clone(),
             max_frame: self.max_frame,
-            hearing: Mutex::new(Hearing::new(conn.stats().udp_rx.datagrams, now())),
-            conn: Mutex::new(conn),
+            link: Mutex::new(Link::new(conn)),
             dialing: tokio::sync::Mutex::new(()),
             following: Mutex::new(None),
         });
@@ -889,9 +888,8 @@ struct Remote {
     app: String,
     waker: Option<Arc<dyn Waker>>,
     max_frame: usize,
-    /// When `conn` last heard from the peer.
-    hearing: Mutex<Hearing>,
-    conn: Mutex<Connection>,
+    /// The connection, and when it last heard from the peer.
+    link: Mutex<Link>,
     /// Held while dialing, so that requests which find the connection lost
     /// at the same time dial once between them.
     dialing: tokio::sync::Mutex<()>,
@@ -902,10 +900,7 @@ struct Remote {
 
 impl Remote {
     fn current(&self) -> Connection {
-        self.conn
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone()
+        lock(&self.link).conn.clone()
     }
 
     /// The connection for a new request, dialing again first if the last one
@@ -913,9 +908,12 @@ impl Remote {
     /// already under way when its connection is lost fails instead of being
     /// sent again, since it may have taken effect.
     async fn connection(&self) -> Result<Connection, WireError> {
-        let conn = self.current();
+        let (conn, fresh) = {
+            let link = lock(&self.link);
+            (link.conn.clone(), link.hearing.fresh(now()))
+        };
         if conn.close_reason().is_none() {
-            if lock(&self.hearing).fresh(now()) {
+            if fresh {
                 return Ok(conn);
             }
             tracing::debug!(
@@ -935,18 +933,13 @@ impl Remote {
         let conn = dial(&self.endpoint, &addr, &self.app, self.waker.as_deref())
             .await
             .map_err(|e| WireError::Stream(e.to_string()))?;
-        *lock(&self.hearing) = Hearing::new(conn.stats().udp_rx.datagrams, now());
-        *self
-            .conn
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = conn.clone();
+        *lock(&self.link) = Link::new(conn.clone());
         Ok(conn)
     }
 
     /// Looks at the connection for datagrams from the peer (see [`look_at`]).
     fn look(&self) {
-        let rx = self.current().stats().udp_rx.datagrams;
-        lock(&self.hearing).look(rx, now());
+        lock(&self.link).look(now());
     }
 
     /// Starts reading the peer's address updates on `conn`, unless they are
@@ -1031,6 +1024,29 @@ async fn look_at(remote: Weak<Remote>) {
             return;
         };
         remote.look();
+    }
+}
+
+/// A remote's connection and its [`Hearing`], under one lock, so that the
+/// two are replaced together: a look never counts one connection's datagrams
+/// against another's, and a request never takes one connection with
+/// another's hearing.
+struct Link {
+    conn: Connection,
+    hearing: Hearing,
+}
+
+impl Link {
+    /// A connection just made.
+    fn new(conn: Connection) -> Self {
+        let hearing = Hearing::new(conn.stats().udp_rx.datagrams, now());
+        Link { conn, hearing }
+    }
+
+    /// Looks at the connection for datagrams from the peer.
+    fn look(&mut self, now: (Instant, SystemTime)) {
+        let rx = self.conn.stats().udp_rx.datagrams;
+        self.hearing.look(rx, now);
     }
 }
 
@@ -1745,6 +1761,58 @@ mod tests {
             start.1 + Duration::from_secs(600),
         );
         assert!(!hearing.fresh(woke));
+    }
+
+    /// Dialing again replaces the connection and its hearing together, so a
+    /// look or a request after it sees the new connection with its own.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_redial_replaces_the_connection_and_its_hearing_together() {
+        let loopback: SocketAddr = (Ipv4Addr::LOCALHOST, 0).into();
+        let key = NodeKey::generate();
+        let server = Node::builder()
+            .relays(Relays::None)
+            .bind_addr(loopback)
+            .authorizer(crate::hooks::Allowlist::new([key.public()]))
+            .serve(
+                "test/1",
+                crate::service::Methods::new().unary("echo", |_, args| async move { Ok(args) }),
+            )
+            .bind()
+            .await
+            .unwrap();
+        let client_node = Node::builder()
+            .secret_key(key)
+            .relays(Relays::None)
+            .bind_addr(loopback)
+            .bind()
+            .await
+            .unwrap();
+        let client = client_node
+            .connect(server.bound_addr(), "test/1")
+            .await
+            .unwrap();
+        let Inner::Remote(remote) = &client.inner else {
+            panic!("a peer's client is remote");
+        };
+        let hi = Value::Text("hi".into());
+        assert_eq!(client.call("echo", hi.clone()).await.unwrap(), hi);
+
+        let old = remote.current();
+        lock(&remote.link).hearing.lost = true;
+        let new = remote.connection().await.unwrap();
+        assert_ne!(new.stable_id(), old.stable_id(), "dialed again");
+        assert!(old.close_reason().is_some(), "the old connection is closed");
+        {
+            let mut link = lock(&remote.link);
+            assert_eq!(link.conn.stable_id(), new.stable_id());
+            assert!(link.hearing.fresh(now()), "the new connection's hearing");
+            link.look(now());
+            assert_eq!(link.hearing.rx, new.stats().udp_rx.datagrams);
+        }
+        assert_eq!(client.call("echo", hi.clone()).await.unwrap(), hi);
+
+        client_node.shutdown().await;
+        server.shutdown().await;
     }
 
     #[tokio::test]
