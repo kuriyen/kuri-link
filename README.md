@@ -10,8 +10,10 @@ the Mongol Empire's *örtöö* relay network: messages travel station to station
 until they arrive.
 
 > **Status: 0.3, experimental.** Wire format 1 is kept compatible from 0.1.0 on;
-> the APIs may still change in 0.4 (see [CHANGELOG.md](CHANGELOG.md)). Nothing
-> is published to crates.io or pub.dev; depend on a git tag.
+> the APIs may still change in 0.4 (see [CHANGELOG.md](CHANGELOG.md)).
+> `kuri-link` is on crates.io from 0.3.3 on; `kuri-link-ffi` and the Dart
+> package are not published, so an app with a Flutter front end depends on a
+> git tag (see [docs/integration.md](docs/integration.md)).
 
 ## What it gives an app
 

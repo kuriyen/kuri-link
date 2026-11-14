@@ -8,13 +8,14 @@ members = [
 ]
 
 [workspace.package]
-version = "0.3.2"
+version = "0.3.3"
 edition = "2021"
 rust-version = "1.85"
 authors = ["bayanasar"]
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/kuriyen/kuri-link"
-# Nothing is published until the wire format survives a real-device spike.
+# Only kuri-link itself is published to crates.io, from 0.3.3 on. The FFI and
+# the gateway are built from source, from the same git tag as the Dart package.
 publish = false
 
 [workspace.dependencies]

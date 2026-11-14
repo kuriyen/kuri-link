@@ -35,13 +35,16 @@ in [`design.md`](design.md).
 
 ## Versions
 
-Kuri Link is not on crates.io or pub.dev. Depend on a git tag, and name the
-same one in Cargo and in pub:
+An app with a Flutter front end depends on a git tag, and names the same one
+in Cargo and in pub: `kuri-link-ffi` and the Dart package are not published.
+(A Rust program alone can take `kuri-link` from crates.io instead, from 0.3.3
+on; with the FFI, take both from the tag, or the two would build different
+copies of `kuri-link`.)
 
 ```toml
 [dependencies]
-kuri-link = { git = "https://github.com/kuriyen/kuri-link", tag = "v0.3.2" }
-kuri-link-ffi = { git = "https://github.com/kuriyen/kuri-link", tag = "v0.3.2" }
+kuri-link = { git = "https://github.com/kuriyen/kuri-link", tag = "v0.3.3" }
+kuri-link-ffi = { git = "https://github.com/kuriyen/kuri-link", tag = "v0.3.3" }
 ```
 
 ```yaml
@@ -50,7 +53,7 @@ dependencies:
     git:
       url: https://github.com/kuriyen/kuri-link
       path: dart
-      ref: v0.3.2
+      ref: v0.3.3
 ```
 
 The Dart package's generated code and the Rust side each carry a hash of the

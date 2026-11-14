@@ -20,7 +20,11 @@ depend on a tag.
   `KURI-LINK:` followed by base32. Peer files and tickets written by 0.1.0 still
   read in later releases.
 
-## Unreleased
+## 0.3.3 — 2026-11-14
+
+- **`kuri-link` is published to crates.io.** `kuri-link-ffi`, the gateway and
+  the Dart package are not: an app with a Flutter front end still takes all of
+  them from this tag.
 
 ### `kuri-link`
 
