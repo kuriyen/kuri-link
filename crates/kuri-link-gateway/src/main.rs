@@ -4,7 +4,7 @@
 //! ```text
 //! kuri-link-gateway [--dir DIR] [--port PORT] [--bind ADDR] [--relay URL]...
 //!                   [--port-mapping] [--local-discovery] [--relay-access ADDR]
-//! kuri-link-gateway [--dir DIR] pair phone|back-end
+//! kuri-link-gateway [--dir DIR] pair phone|browser|back-end
 //! kuri-link-gateway [--dir DIR] status
 //! kuri-link-gateway [--dir DIR] unpair KEY
 //! ```
@@ -50,7 +50,18 @@
 //! `pair phone` asks the running gateway for a ticket a phone redeems, and
 //! `pair back-end` for one a back end redeems; each pairs one device within
 //! ten minutes. The ticket is printed on one line, and on a terminal it is
-//! drawn as a QR code as well.
+//! drawn as a QR code as well. A phone ticket works only where the phone can
+//! reach the gateway without the relay, which in practice means at home: the
+//! relay does not carry a device before it is paired.
+//!
+//! `pair browser` asks for a ticket a web page redeems, which reaches the
+//! gateway only through a relay. The ticket carries a temporary key, which
+//! the relay carries while the ticket is live; the page connects as it and
+//! pairs its own key, and the temporary one is void from then on. Such a
+//! ticket pairs from anywhere the relay reaches, so it is worth more to
+//! whoever sees it than a phone ticket shown at home; pass it as a secret,
+//! and in a link only after the `#`. The page is then listed among the
+//! phones.
 //!
 //! `status` lists the apps that back ends registered and whether each is
 //! served now, then the paired phones and back ends. `unpair KEY` removes a
@@ -99,7 +110,7 @@ const KEY_HEADERS: [&str; 2] = ["x-iroh-nodeid", "x-iroh-endpoint-id"];
 const USAGE: &str = "usage: kuri-link-gateway [--dir DIR] [--port PORT] [--bind ADDR] \
                      [--relay URL]... [--port-mapping] [--local-discovery] \
                      [--relay-access ADDR]\n       \
-                     kuri-link-gateway [--dir DIR] pair phone|back-end | status | unpair KEY";
+                     kuri-link-gateway [--dir DIR] pair phone|browser|back-end | status | unpair KEY";
 
 #[tokio::main]
 async fn main() {
@@ -163,7 +174,7 @@ async fn run() -> Result<(), String> {
     let words: Vec<&str> = command.iter().map(String::as_str).collect();
     match words.as_slice() {
         [] => serve(&dir, options).await,
-        ["pair", "phone" | "back-end"] => {
+        ["pair", "phone" | "browser" | "back-end"] => {
             let ticket = ask(&dir, &command.join(" ")).await?;
             let ticket = ticket.trim();
             // One line, so a script or a test can read it.
@@ -173,10 +184,10 @@ async fn run() -> Result<(), String> {
             }
             eprintln!(
                 "the ticket above pairs one {} with the gateway within {} minutes",
-                if words[1] == "phone" {
-                    "phone"
-                } else {
-                    "back end"
+                match words[1] {
+                    "phone" => "phone",
+                    "browser" => "browser",
+                    _ => "back end",
                 },
                 TICKET_TTL.as_secs() / 60,
             );
@@ -222,7 +233,7 @@ async fn serve(dir: &Path, options: Options) -> Result<(), String> {
             .map_err(|e| format!("--relay-access {addr}: {e}"))?;
         let carried = Carried {
             gateway: key.public(),
-            phones: phones.peers().clone(),
+            phones: phones.clone(),
             back_ends: gateway.pairing().peers().clone(),
         };
         // Answer from now on: the relay checks the gateway's own key as soon
@@ -422,6 +433,11 @@ impl Home {
                 tracing::info!("issued a ticket for a phone");
                 Ok(format!("{}\n", self.phones.issue(self.addr(), TICKET_TTL)))
             }
+            ["pair", "browser"] => {
+                tracing::info!("issued a ticket for a browser");
+                let ticket = self.phones.issue_with_key(self.addr(), TICKET_TTL);
+                Ok(format!("{ticket}\n"))
+            }
             ["pair", "back-end"] => {
                 tracing::info!("issued a ticket for a back end");
                 let ticket = self.gateway.pairing().issue(self.addr(), TICKET_TTL);
@@ -487,18 +503,22 @@ impl Home {
     }
 }
 
-/// Whom the home's relay may carry: the gateway, and the phones and back ends
-/// paired with it at the moment it asks.
+/// Whom the home's relay may carry: the gateway, the phones and back ends
+/// paired with it at the moment it asks, and the temporary key of a browser
+/// ticket still live.
 #[derive(Clone)]
 struct Carried {
     gateway: PeerId,
-    phones: PeerSet,
+    phones: Pairing,
     back_ends: PeerSet,
 }
 
 impl Carried {
     fn admits(&self, key: &PeerId) -> bool {
-        *key == self.gateway || self.phones.contains(key) || self.back_ends.contains(key)
+        *key == self.gateway
+            || self.phones.peers().contains(key)
+            || self.phones.carries(key)
+            || self.back_ends.contains(key)
     }
 
     /// Answers the access checks of an `iroh-relay` whose `access.http.url`

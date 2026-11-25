@@ -426,6 +426,41 @@ async fn the_gateway_tells_its_relay_to_carry_what_is_paired_and_nothing_else() 
     back_end.shutdown().await;
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn the_relay_carries_a_browser_tickets_temporary_key_until_it_is_redeemed() {
+    let dir = Scratch::new();
+    let at = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .to_string();
+    let (_gateway, _ready) = start_with(&dir.0, &["--relay-access", &at]);
+
+    let phone_ticket = ticket(&dir.0, "phone");
+    assert!(phone_ticket.key.is_none(), "a phone ticket stays as it was");
+
+    let ticket = ticket(&dir.0, "browser");
+    let temporary = ticket.key.clone().expect("a browser ticket carries a key");
+    let temporary_id = temporary.public().to_string();
+    assert!(carries(&at, &temporary_id), "while the ticket is live");
+
+    let browser = Node::builder().relays(Relays::None).bind().await.unwrap();
+    let id = browser.id().to_string();
+    assert!(!carries(&at, &id), "not before it pairs");
+    browser.pair(&ticket).await.expect("pairs");
+    assert!(carries(&at, &id), "the browser, once paired");
+    assert!(
+        !carries(&at, &temporary_id),
+        "the temporary key, once redeemed"
+    );
+    assert!(
+        command(&dir.0, &["status"]).unwrap().contains(&id),
+        "listed among the phones"
+    );
+
+    browser.shutdown().await;
+}
+
 #[test]
 fn the_relay_check_stays_on_this_machine() {
     let dir = Scratch::new();
