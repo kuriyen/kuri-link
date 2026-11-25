@@ -46,6 +46,14 @@ impl PeerId {
     pub(crate) fn from_iroh(key: iroh::PublicKey) -> PeerId {
         PeerId(key)
     }
+
+    /// Whether `signature` is this key's Ed25519 signature over `message`,
+    /// checked strictly (no malleable or small-order forms).
+    pub fn verify(&self, message: &[u8], signature: &[u8; 64]) -> bool {
+        self.0
+            .verify(message, &iroh::Signature::from_bytes(signature))
+            .is_ok()
+    }
 }
 
 impl fmt::Display for PeerId {
@@ -99,8 +107,19 @@ impl NodeKey {
         PeerId(self.0.public())
     }
 
+    /// This key's Ed25519 signature over `message`. Sign only messages that
+    /// name what they are for, so a signature made for one purpose cannot be
+    /// replayed for another.
+    pub fn sign(&self, message: &[u8]) -> [u8; 64] {
+        self.0.sign(message).to_bytes()
+    }
+
     pub(crate) fn into_iroh(self) -> iroh::SecretKey {
         self.0
+    }
+
+    pub(crate) fn from_iroh(key: iroh::SecretKey) -> NodeKey {
+        NodeKey(key)
     }
 }
 

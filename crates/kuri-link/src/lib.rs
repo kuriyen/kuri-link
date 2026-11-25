@@ -64,7 +64,9 @@ pub use node::{
     CallError, Client, Error, Node, NodeBuilder, PathInfo, Reach, Relays, Route, ADDR_METHOD,
     RESERVED_PREFIX,
 };
-pub use pairing::{PairError, PairToken, Pairing, Ticket, TicketError, PAIR_APP, PAIR_METHOD};
+pub use pairing::{
+    PairError, PairToken, Pairing, Ticket, TicketError, PAIR_APP, PAIR_KEY_METHOD, PAIR_METHOD,
+};
 pub use peers::PeerSet;
 pub use service::{from_value, to_value, AppError, Duplex, Methods, OpenHandler, Service};
 pub use uplink::Registration;

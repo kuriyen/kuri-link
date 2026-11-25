@@ -5,6 +5,15 @@
 //! code, dials the address and calls `pair` with the token. The back end
 //! spends the token and admits the key the handshake proved. From then on that
 //! key is admitted like any paired peer, and the ticket is worthless.
+//!
+//! A device that can reach the back end only through a relay, such as a web
+//! page, cannot redeem an ordinary ticket: a relay that carries only paired
+//! keys refuses it before it gets there. For such a device the back end
+//! issues a ticket with a temporary key ([`Pairing::issue_with_key`]). The
+//! device connects *as* that key, which the back end lets the relay carry
+//! while the ticket is live, and calls `pair-key` to pair its own long-term
+//! key, which it proves by a signature. The temporary key is admitted to that
+//! one method once, and never paired itself.
 
 use std::collections::HashMap;
 use std::fmt;
@@ -15,10 +24,10 @@ use std::time::{Duration, Instant};
 use ciborium::Value;
 use serde::{Deserialize, Serialize};
 
-use crate::addr::PeerAddr;
+use crate::addr::{NodeKey, PeerAddr, PeerId};
 use crate::gateway::GATEWAY_APP;
 use crate::hooks::{AuthRequest, Authorizer, Caller, Denied, Origin};
-use crate::node::{CallError, Error, Node};
+use crate::node::{CallError, Error, Node, Relays};
 use crate::peers::PeerSet;
 use crate::service::{AppError, Service};
 use crate::BoxFuture;
@@ -28,8 +37,16 @@ use crate::BoxFuture;
 /// asked to serve an application of this name.
 pub const PAIR_APP: &str = "pair";
 
-/// The one method of [`PAIR_APP`].
+/// The method of [`PAIR_APP`] that pairs the key the caller connected with.
 pub const PAIR_METHOD: &str = "pair";
+
+/// The method of [`PAIR_APP`] that pairs another key, which the caller proves
+/// by a signature. Only a ticket's temporary key may call it, once.
+pub const PAIR_KEY_METHOD: &str = "pair-key";
+
+/// Opens every message a `pair-key` signature covers, so that such a
+/// signature means nothing anywhere else.
+const PAIR_KEY_DOMAIN: &[u8] = b"kuri-link/pair-key/v1\0";
 
 const TICKET_PREFIX: &str = "KURI-LINK:";
 const TICKET_VERSION: u32 = 1;
@@ -37,6 +54,10 @@ const TICKET_VERSION: u32 = 1;
 /// The longest a ticket stays redeemable. A ticket is meant to be shown and
 /// scanned on the spot; one that lingers is a standing invitation.
 const MAX_TTL: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// The longest a ticket with a temporary key stays redeemable. Such a ticket
+/// works from anywhere a relay reaches, not only where its QR code is shown.
+const MAX_KEYED_TTL: Duration = Duration::from_secs(60 * 60);
 
 /// A one-time pairing secret: 128 random bits. `Debug` never shows them.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -61,17 +82,34 @@ impl fmt::Debug for PairToken {
     }
 }
 
-/// What a pairing QR code carries: where the back end is, and a one-time token.
+/// What a pairing QR code carries: where the back end is, a one-time token,
+/// and, for a device that reaches the back end only through a relay, a
+/// temporary key to connect with.
 ///
 /// The text form is `KURI-LINK:` followed by base32, characters a QR code's
 /// alphanumeric mode encodes compactly. Reading it back accepts lower case and
 /// ignores whitespace. Until it is redeemed or expires, the text is a secret:
-/// whoever presents it first can pair.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// whoever presents it first can pair. Passed in a link, it belongs after the
+/// `#`, which a browser never sends to a server.
+#[derive(Debug, Clone)]
 pub struct Ticket {
     pub addr: PeerAddr,
     pub token: PairToken,
+    /// The temporary key of a ticket from [`Pairing::issue_with_key`]: a
+    /// device connects as this key to call `pair-key`. `None` in an ordinary
+    /// ticket, and in one an older reader made.
+    pub key: Option<NodeKey>,
 }
+
+impl PartialEq for Ticket {
+    fn eq(&self, other: &Ticket) -> bool {
+        self.addr == other.addr
+            && self.token == other.token
+            && self.key.as_ref().map(NodeKey::to_bytes) == other.key.as_ref().map(NodeKey::to_bytes)
+    }
+}
+
+impl Eq for Ticket {}
 
 /// The CBOR inside a ticket's text. Named keys, like the wire format, so a
 /// later version can add fields that this one ignores.
@@ -84,6 +122,10 @@ struct TicketWire {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     relay: Vec<String>,
     token: serde_bytes::ByteBuf,
+    /// The temporary secret key. Readers before it ignore it, and redeem the
+    /// ticket the ordinary way.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    tkey: Option<serde_bytes::ByteBuf>,
 }
 
 /// Why a ticket's text could not be read.
@@ -99,6 +141,10 @@ impl fmt::Display for Ticket {
             ip: self.addr.addrs.iter().map(|a| a.to_string()).collect(),
             relay: self.addr.relays.iter().map(|u| u.to_string()).collect(),
             token: serde_bytes::ByteBuf::from(self.token.0.to_vec()),
+            tkey: self
+                .key
+                .as_ref()
+                .map(|key| serde_bytes::ByteBuf::from(key.to_bytes().to_vec())),
         };
         let mut cbor = Vec::new();
         ciborium::into_writer(&wire, &mut cbor).map_err(|_| fmt::Error)?;
@@ -137,9 +183,20 @@ impl FromStr for Ticket {
             .as_slice()
             .try_into()
             .map_err(|_| TicketError("the token is not 16 bytes".into()))?;
+        let key = match wire.tkey {
+            None => None,
+            Some(bytes) => {
+                let bytes: [u8; 32] = bytes
+                    .as_slice()
+                    .try_into()
+                    .map_err(|_| TicketError("the temporary key is not 32 bytes".into()))?;
+                Some(NodeKey::from_bytes(&bytes))
+            }
+        };
         Ok(Ticket {
             addr,
             token: PairToken(token),
+            key,
         })
     }
 }
@@ -157,10 +214,26 @@ impl FromStr for Ticket {
 #[derive(Clone)]
 pub struct Pairing {
     peers: PeerSet,
-    tokens: Arc<Mutex<HashMap<PairToken, Instant>>>,
+    tokens: Arc<Mutex<HashMap<PairToken, Outstanding>>>,
     /// The application whose method `pair` redeems a ticket: [`PAIR_APP`],
     /// or a gateway's own door for back ends.
     door: &'static str,
+}
+
+/// A ticket not yet redeemed, as the back end keeps it. Of a temporary key
+/// only the public half is kept; the secret half is only in the ticket.
+#[derive(Clone, Copy)]
+struct Outstanding {
+    expires: Instant,
+    /// Who issued the ticket: the key in its address.
+    issuer: PeerId,
+    temporary: Option<PeerId>,
+}
+
+impl Outstanding {
+    fn live(&self) -> bool {
+        self.expires > Instant::now()
+    }
 }
 
 impl Pairing {
@@ -186,18 +259,57 @@ impl Pairing {
     /// Issues a ticket for the back end at `addr`, usually [`Node::addr`],
     /// good for one device within `ttl`. `ttl` is capped at a day.
     pub fn issue(&self, addr: PeerAddr, ttl: Duration) -> Ticket {
+        self.outstanding(addr, ttl.min(MAX_TTL), None)
+    }
+
+    /// Issues a ticket that carries a temporary key, for a device that can
+    /// reach the back end at `addr` only through a relay, such as a web page.
+    /// Good for one device within `ttl`, capped at an hour.
+    ///
+    /// While the ticket is live, [`Pairing::carries`] says yes to its
+    /// temporary key, so a relay that asks can carry it. The key is admitted
+    /// to `pair-key` alone, once, and is never paired itself. An older
+    /// device ignores the key and redeems the ticket the ordinary way, with
+    /// its own key; that too spends the temporary one.
+    pub fn issue_with_key(&self, addr: PeerAddr, ttl: Duration) -> Ticket {
+        let key = NodeKey::generate();
+        let mut ticket = self.outstanding(addr, ttl.min(MAX_KEYED_TTL), Some(key.public()));
+        ticket.key = Some(key);
+        ticket
+    }
+
+    fn outstanding(&self, addr: PeerAddr, ttl: Duration, temporary: Option<PeerId>) -> Ticket {
         let token = PairToken::generate();
         let now = Instant::now();
         let mut tokens = self.tokens();
-        tokens.retain(|_, expires| *expires > now);
-        tokens.insert(token, now + ttl.min(MAX_TTL));
-        Ticket { addr, token }
+        tokens.retain(|_, ticket| ticket.expires > now);
+        tokens.insert(
+            token,
+            Outstanding {
+                expires: now + ttl,
+                issuer: addr.id,
+                temporary,
+            },
+        );
+        Ticket {
+            addr,
+            token,
+            key: None,
+        }
+    }
+
+    /// Whether `key` is the temporary key of a ticket still live: whom a
+    /// relay that asks the back end may carry, besides the paired peers.
+    pub fn carries(&self, key: &PeerId) -> bool {
+        self.tokens()
+            .values()
+            .any(|ticket| ticket.live() && ticket.temporary == Some(*key))
     }
 
     /// Withdraws `ticket`. Returns whether it could still have been redeemed.
     pub fn revoke(&self, ticket: &Ticket) -> bool {
         let removed = self.tokens().remove(&ticket.token);
-        removed.is_some_and(|expires| expires > Instant::now())
+        removed.is_some_and(|ticket| ticket.live())
     }
 
     /// Withdraws every ticket not yet redeemed.
@@ -205,16 +317,15 @@ impl Pairing {
         self.tokens().clear();
     }
 
-    /// Spends `token`. Returns whether it was live.
-    fn redeem(&self, token: &[u8]) -> bool {
-        let Ok(token) = <[u8; 16]>::try_from(token) else {
-            return false;
-        };
-        let removed = self.tokens().remove(&PairToken(token));
-        removed.is_some_and(|expires| expires > Instant::now())
+    /// Spends `token`. Returns its ticket if it was live.
+    fn redeem(&self, token: &[u8]) -> Option<Outstanding> {
+        let token = <[u8; 16]>::try_from(token).ok()?;
+        self.tokens()
+            .remove(&PairToken(token))
+            .filter(Outstanding::live)
     }
 
-    fn tokens(&self) -> MutexGuard<'_, HashMap<PairToken, Instant>> {
+    fn tokens(&self) -> MutexGuard<'_, HashMap<PairToken, Outstanding>> {
         self.tokens
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -241,15 +352,28 @@ impl Authorizer for Pairing {
     fn authorize<'a>(&'a self, req: AuthRequest<'a>) -> BoxFuture<'a, Result<Caller, Denied>> {
         // Presented at the pairing door, a token is spent whatever happens
         // next, so one ticket can never admit a second device.
-        let redeemed = req.app == self.door
-            && req.method == PAIR_METHOD
-            && req.credential.is_some_and(|token| self.redeem(token));
-        let admitted = redeemed || self.peers.contains(&req.peer);
+        let door = req.app == self.door;
+        let ticket = if door && (req.method == PAIR_METHOD || req.method == PAIR_KEY_METHOD) {
+            req.credential.and_then(|token| self.redeem(token))
+        } else {
+            None
+        };
+        let claims = if door && req.method == PAIR_KEY_METHOD {
+            // Only the ticket's own temporary key, which the handshake proved,
+            // and the method learns which ticket it came with.
+            ticket
+                .filter(|ticket| ticket.temporary == Some(req.peer))
+                .map(|ticket| pair_key_claims(&ticket, req.credential.unwrap_or_default()))
+        } else {
+            // A temporary key never pairs itself: it would outlive its ticket.
+            let redeemed = ticket.is_some_and(|ticket| ticket.temporary != Some(req.peer));
+            (redeemed || self.peers.contains(&req.peer)).then_some(Value::Null)
+        };
         Box::pin(async move {
-            if admitted {
+            if let Some(claims) = claims {
                 Ok(Caller {
                     origin: Origin::Peer(req.peer),
-                    claims: Value::Null,
+                    claims,
                 })
             } else {
                 Err(Denied(format!(
@@ -261,10 +385,89 @@ impl Authorizer for Pairing {
     }
 }
 
-/// Adds the caller to the peer set. Reached only by a caller the pairing
-/// admitted: already paired, or holding a live token it has just spent.
+/// What a `pair-key` signature covers, fixed-length fields after a domain
+/// string: who issued the ticket, so the signature is worth nothing at
+/// another back end; the temporary key and the token, so it is worth nothing
+/// with another ticket; and the key being paired, which the signature proves.
+pub(crate) fn pair_key_message(
+    issuer: &PeerId,
+    temporary: &PeerId,
+    token: &[u8; 16],
+    key: &PeerId,
+) -> Vec<u8> {
+    let mut message = Vec::with_capacity(PAIR_KEY_DOMAIN.len() + 32 + 32 + 16 + 32);
+    message.extend_from_slice(PAIR_KEY_DOMAIN);
+    message.extend_from_slice(issuer.as_bytes());
+    message.extend_from_slice(temporary.as_bytes());
+    message.extend_from_slice(token);
+    message.extend_from_slice(key.as_bytes());
+    message
+}
+
+/// What the door tells `pair-key` about the ticket its caller presented.
+fn pair_key_claims(ticket: &Outstanding, token: &[u8]) -> Value {
+    Value::Map(vec![
+        (
+            Value::Text("issuer".into()),
+            Value::Bytes(ticket.issuer.as_bytes().to_vec()),
+        ),
+        (Value::Text("token".into()), Value::Bytes(token.to_vec())),
+    ])
+}
+
+/// The `name` entry of a CBOR map, as `N` bytes.
+fn field<const N: usize>(map: &Value, name: &str) -> Option<[u8; N]> {
+    let Value::Map(entries) = map else {
+        return None;
+    };
+    entries.iter().find_map(|(k, v)| match (k, v) {
+        (Value::Text(k), Value::Bytes(v)) if k == name => v.as_slice().try_into().ok(),
+        _ => None,
+    })
+}
+
+/// Adds a key to the peer set. Reached only by a caller the pairing
+/// admitted: already paired, holding a live token it has just spent, or, for
+/// `pair-key`, connected as the temporary key of the ticket it presented.
 pub(crate) struct PairService {
     peers: PeerSet,
+}
+
+impl PairService {
+    /// The key `pair-key` pairs: the one its arguments name, if their
+    /// signature proves it for this ticket.
+    fn proven_key(caller: &Caller, args: &Value) -> Result<PeerId, AppError> {
+        let temporary = caller
+            .peer()
+            .ok_or_else(|| AppError::Failed("only a peer can pair".into()))?;
+        let (Some(issuer), Some(token)) = (
+            field::<32>(&caller.claims, "issuer"),
+            field::<16>(&caller.claims, "token"),
+        ) else {
+            return Err(AppError::Failed(
+                "pair-key needs a ticket's temporary key".into(),
+            ));
+        };
+        let issuer = PeerId::from_bytes(&issuer)
+            .map_err(|_| AppError::Failed("pair-key needs a ticket's temporary key".into()))?;
+        let (Some(key), Some(sig)) = (field::<32>(args, "key"), field::<64>(args, "sig")) else {
+            return Err(AppError::BadArgs(
+                "pair-key takes {key: 32 bytes, sig: 64 bytes}".into(),
+            ));
+        };
+        let key = PeerId::from_bytes(&key).map_err(|e| AppError::BadArgs(e.to_string()))?;
+        if key == temporary {
+            return Err(AppError::Failed(
+                "the long-term key cannot be the temporary one".into(),
+            ));
+        }
+        if !key.verify(&pair_key_message(&issuer, &temporary, &token, &key), &sig) {
+            return Err(AppError::Failed(
+                "the signature does not prove the key".into(),
+            ));
+        }
+        Ok(key)
+    }
 }
 
 impl Service for PairService {
@@ -272,15 +475,16 @@ impl Service for PairService {
         self: Arc<Self>,
         caller: Caller,
         method: String,
-        _args: Value,
+        args: Value,
     ) -> BoxFuture<'static, Result<Value, AppError>> {
         Box::pin(async move {
-            if method != PAIR_METHOD {
-                return Err(AppError::NoSuchMethod(method));
-            }
-            let peer = caller
-                .peer()
-                .ok_or_else(|| AppError::Failed("only a peer can pair".into()))?;
+            let peer = match method.as_str() {
+                PAIR_METHOD => caller
+                    .peer()
+                    .ok_or_else(|| AppError::Failed("only a peer can pair".into()))?,
+                PAIR_KEY_METHOD => PairService::proven_key(&caller, &args)?,
+                _ => return Err(AppError::NoSuchMethod(method)),
+            };
             // The set may write a file and sync it; keep that off the runtime.
             let peers = self.peers.clone();
             let stored = tokio::task::spawn_blocking(move || peers.insert(peer))
@@ -314,8 +518,61 @@ impl Node {
     /// Redeems `ticket` with the back end that issued it, which from then on
     /// admits this node's key. Returns the back end's address, to keep and
     /// pass to [`Node::connect`] later.
+    ///
+    /// A ticket with a temporary key is redeemed through a second, short-lived
+    /// node bound to that key and to the ticket's relays: it calls `pair-key`
+    /// with this node's key and signature, and shuts down. That works where
+    /// only a relay reaches the back end.
     pub async fn pair(&self, ticket: &Ticket) -> Result<PeerAddr, PairError> {
-        self.redeem(ticket, PAIR_APP).await
+        match &ticket.key {
+            None => self.redeem(ticket, PAIR_APP).await,
+            Some(temporary) => self.redeem_by_key(ticket, temporary).await,
+        }
+    }
+
+    async fn redeem_by_key(
+        &self,
+        ticket: &Ticket,
+        temporary: &NodeKey,
+    ) -> Result<PeerAddr, PairError> {
+        let me = self.key();
+        let message = pair_key_message(
+            &ticket.addr.id,
+            &temporary.public(),
+            ticket.token.as_bytes(),
+            &me.public(),
+        );
+        let args = Value::Map(vec![
+            (
+                Value::Text("key".into()),
+                Value::Bytes(me.public().as_bytes().to_vec()),
+            ),
+            (
+                Value::Text("sig".into()),
+                Value::Bytes(me.sign(&message).to_vec()),
+            ),
+        ]);
+        let relays = &ticket.addr.relays;
+        let door = Node::builder()
+            .secret_key(temporary.clone())
+            .relays(if relays.is_empty() {
+                Relays::None
+            } else {
+                Relays::Custom(relays.iter().cloned().collect())
+            })
+            .bind()
+            .await?;
+        let called = async {
+            let client = door
+                .connect(ticket.addr.clone(), PAIR_APP)
+                .await?
+                .with_credential(ticket.token.as_bytes().to_vec());
+            client.call(PAIR_KEY_METHOD, args).await?;
+            Ok::<_, PairError>(())
+        }
+        .await;
+        door.shutdown().await;
+        called.map(|()| ticket.addr.clone())
     }
 
     /// Redeems `ticket`, which a gateway's [`Gateway::pairing`] issued, so
@@ -369,6 +626,7 @@ mod tests {
         let ticket = Ticket {
             addr,
             token: PairToken([0x11; 16]),
+            key: None,
         };
         assert_eq!(ticket.to_string(), TICKET);
         assert_eq!(TICKET.parse::<Ticket>().unwrap(), ticket);
@@ -376,8 +634,468 @@ mod tests {
         let bare = Ticket {
             addr: PeerAddr::new(id),
             token: PairToken([0x22; 16]),
+            key: None,
         };
         assert_eq!(bare.to_string(), BARE);
         assert_eq!(BARE.parse::<Ticket>().unwrap(), bare);
+    }
+
+    /// A ticket with a temporary key, as this version writes it: the map
+    /// `{v: 1, id, relay, token: 0x33…, tkey: 0x55…}`, checked with a CBOR
+    /// reader apart from this crate's.
+    const KEYED: &str = "KURI-LINK:UVQXMALCNFSFQIHKJJWGHYU4KIFL55KQPMJS5RPZSVDXNLV6XZ5ZEQQ65JURIRWSFRSXEZLMMF4YC6A2NB2HI4DTHIXS64TFNRQXSLTFPBQW24DMMUXG64THF5SXI33LMVXFAMZTGMZTGMZTGMZTGMZTGMZTGM3EORVWK6KYEBKVKVKVKVKVKVKVKVKVKVKVKVKVKVKVKVKVKVKVKVKVKVKVKVKVK";
+
+    fn keyed() -> Ticket {
+        let id = NodeKey::from_bytes(&[7; 32]).public();
+        Ticket {
+            addr: PeerAddr::new(id).with_relay("https://relay.example.org".parse().unwrap()),
+            token: PairToken([0x33; 16]),
+            key: Some(NodeKey::from_bytes(&[0x55; 32])),
+        }
+    }
+
+    #[test]
+    fn a_ticket_with_a_temporary_key_reads_and_writes_the_same() {
+        assert_eq!(keyed().to_string(), KEYED);
+        let read: Ticket = KEYED.parse().unwrap();
+        assert_eq!(read, keyed());
+        assert_eq!(read.key.unwrap().to_bytes(), [0x55; 32]);
+    }
+
+    #[test]
+    fn a_reader_before_the_temporary_key_reads_the_rest_of_the_ticket() {
+        // What 0.3 reads: the same map without `tkey`.
+        #[derive(Deserialize)]
+        struct Before {
+            v: u32,
+            id: serde_bytes::ByteBuf,
+            #[serde(default)]
+            relay: Vec<String>,
+            token: serde_bytes::ByteBuf,
+        }
+        let body = KEYED.strip_prefix(TICKET_PREFIX).unwrap();
+        let cbor = data_encoding::BASE32_NOPAD.decode(body.as_bytes()).unwrap();
+        let before: Before = ciborium::from_reader(cbor.as_slice()).unwrap();
+        assert_eq!(before.v, TICKET_VERSION);
+        assert_eq!(before.id.as_slice(), keyed().addr.id.as_bytes());
+        assert_eq!(before.relay, vec!["https://relay.example.org/".to_owned()]);
+        assert_eq!(before.token.as_slice(), &[0x33; 16]);
+    }
+
+    #[test]
+    fn a_temporary_key_of_the_wrong_length_is_refused() {
+        let mut ticket = keyed().to_string();
+        // Rewrite the CBOR with a 31-byte `tkey`.
+        let body = ticket.split_off(TICKET_PREFIX.len());
+        let cbor = data_encoding::BASE32_NOPAD.decode(body.as_bytes()).unwrap();
+        let mut wire: TicketWire = ciborium::from_reader(cbor.as_slice()).unwrap();
+        wire.tkey = Some(serde_bytes::ByteBuf::from(vec![0x55; 31]));
+        let mut cbor = Vec::new();
+        ciborium::into_writer(&wire, &mut cbor).unwrap();
+        let text = format!(
+            "{TICKET_PREFIX}{}",
+            data_encoding::BASE32_NOPAD.encode(&cbor)
+        );
+        assert!(text.parse::<Ticket>().is_err());
+    }
+
+    const ISSUER: [u8; 32] = [7; 32];
+
+    fn issuer() -> PeerId {
+        NodeKey::from_bytes(&ISSUER).public()
+    }
+
+    /// Asks `pairing`'s door about `peer` calling `method` with `token`.
+    fn door(pairing: &Pairing, peer: PeerId, method: &str, token: &[u8]) -> Option<Caller> {
+        let req = AuthRequest {
+            peer,
+            app: PAIR_APP,
+            method,
+            credential: Some(token),
+        };
+        futures_lite_block_on(pairing.authorize(req)).ok()
+    }
+
+    fn futures_lite_block_on<T>(f: BoxFuture<'_, T>) -> T {
+        tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(f)
+    }
+
+    fn call(
+        pairing: &Pairing,
+        caller: Caller,
+        method: &str,
+        args: Value,
+    ) -> Result<Value, AppError> {
+        tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(Arc::new(pairing.service()).call(caller, method.into(), args))
+    }
+
+    fn pair_key_args(key: &PeerId, sig: &[u8; 64]) -> Value {
+        Value::Map(vec![
+            (
+                Value::Text("key".into()),
+                Value::Bytes(key.as_bytes().to_vec()),
+            ),
+            (Value::Text("sig".into()), Value::Bytes(sig.to_vec())),
+        ])
+    }
+
+    /// A browser ticket from a fresh pairing, its temporary key's public
+    /// half, and a long-term key with its proper signature.
+    fn browser() -> (Pairing, Ticket, PeerId, NodeKey, [u8; 64]) {
+        let pairing = Pairing::new(PeerSet::new());
+        let ticket = pairing.issue_with_key(PeerAddr::new(issuer()), Duration::from_secs(60));
+        let temporary = ticket.key.as_ref().unwrap().public();
+        let long = NodeKey::generate();
+        let sig = long.sign(&pair_key_message(
+            &issuer(),
+            &temporary,
+            ticket.token.as_bytes(),
+            &long.public(),
+        ));
+        (pairing, ticket, temporary, long, sig)
+    }
+
+    #[test]
+    fn the_signed_message_is_laid_out_as_documented() {
+        // Built by hand from the documented layout, not by the function the
+        // service checks with, so a field it drops or moves shows here.
+        let (pairing, ticket, temporary, long, _) = browser();
+        let mut message = b"kuri-link/pair-key/v1\0".to_vec();
+        message.extend_from_slice(issuer().as_bytes());
+        message.extend_from_slice(temporary.as_bytes());
+        message.extend_from_slice(ticket.token.as_bytes());
+        message.extend_from_slice(long.public().as_bytes());
+        assert_eq!(message.len(), 22 + 32 + 32 + 16 + 32);
+        let sig = long.sign(&message);
+        let caller = door(
+            &pairing,
+            temporary,
+            PAIR_KEY_METHOD,
+            ticket.token.as_bytes(),
+        )
+        .unwrap();
+        call(
+            &pairing,
+            caller,
+            PAIR_KEY_METHOD,
+            pair_key_args(&long.public(), &sig),
+        )
+        .expect("a signature over the documented message pairs");
+        assert!(pairing.peers().contains(&long.public()));
+    }
+
+    #[test]
+    fn the_temporary_key_pairs_a_long_term_key_it_proves() {
+        let (pairing, ticket, temporary, long, sig) = browser();
+        assert!(pairing.carries(&temporary));
+        let caller = door(
+            &pairing,
+            temporary,
+            PAIR_KEY_METHOD,
+            ticket.token.as_bytes(),
+        )
+        .expect("the temporary key is admitted to pair-key");
+        call(
+            &pairing,
+            caller,
+            PAIR_KEY_METHOD,
+            pair_key_args(&long.public(), &sig),
+        )
+        .unwrap();
+        assert!(pairing.peers().contains(&long.public()));
+        assert!(
+            !pairing.peers().contains(&temporary),
+            "never the temporary key"
+        );
+        assert!(!pairing.carries(&temporary), "void once redeemed");
+        assert!(
+            door(
+                &pairing,
+                temporary,
+                PAIR_KEY_METHOD,
+                ticket.token.as_bytes()
+            )
+            .is_none(),
+            "spent"
+        );
+    }
+
+    #[test]
+    fn only_the_tickets_own_temporary_key_may_call_pair_key() {
+        let (pairing, ticket, temporary, long, _) = browser();
+        assert!(door(
+            &pairing,
+            long.public(),
+            PAIR_KEY_METHOD,
+            ticket.token.as_bytes()
+        )
+        .is_none());
+        // Presented, the token is spent, and the temporary key with it.
+        assert!(!pairing.carries(&temporary));
+        assert!(door(
+            &pairing,
+            temporary,
+            PAIR_KEY_METHOD,
+            ticket.token.as_bytes()
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn pair_key_needs_a_ticket_even_from_a_paired_peer() {
+        let pairing = Pairing::new(PeerSet::new());
+        let paired = NodeKey::generate().public();
+        pairing.peers().insert(paired).unwrap();
+        assert!(door(&pairing, paired, PAIR_KEY_METHOD, &[0; 16]).is_none());
+        assert!(
+            door(&pairing, paired, PAIR_METHOD, &[0; 16]).is_some(),
+            "pair, as before"
+        );
+    }
+
+    #[test]
+    fn pair_key_with_an_ordinary_ticket_is_refused() {
+        let pairing = Pairing::new(PeerSet::new());
+        let ticket = pairing.issue(PeerAddr::new(issuer()), Duration::from_secs(60));
+        let anyone = NodeKey::generate().public();
+        assert!(door(&pairing, anyone, PAIR_KEY_METHOD, ticket.token.as_bytes()).is_none());
+    }
+
+    #[test]
+    fn the_temporary_key_cannot_pair_itself_and_spends_the_ticket_trying() {
+        let (pairing, ticket, temporary, _, _) = browser();
+        assert!(door(&pairing, temporary, PAIR_METHOD, ticket.token.as_bytes()).is_none());
+        assert!(!pairing.carries(&temporary));
+        assert!(door(
+            &pairing,
+            temporary,
+            PAIR_KEY_METHOD,
+            ticket.token.as_bytes()
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn a_device_with_its_own_key_may_redeem_a_browser_ticket_the_ordinary_way() {
+        let (pairing, ticket, temporary, _, _) = browser();
+        let phone = NodeKey::generate().public();
+        let caller = door(&pairing, phone, PAIR_METHOD, ticket.token.as_bytes()).expect("admitted");
+        call(&pairing, caller, PAIR_METHOD, Value::Null).unwrap();
+        assert!(pairing.peers().contains(&phone));
+        assert!(
+            !pairing.carries(&temporary),
+            "the temporary key is void with it"
+        );
+    }
+
+    #[test]
+    fn a_signature_proves_one_key_for_one_ticket_at_one_issuer() {
+        let token_of = |t: &Ticket| *t.token.as_bytes();
+        // Each case: who signs, and the message fields; a bad one fails and
+        // still spends the ticket.
+        type Bend = fn(&mut [u8; 32], &mut [u8; 32], &mut [u8; 16], &mut [u8; 32]);
+        let cases: [(&str, Bend); 4] = [
+            ("another issuer", |i, _, _, _| i[0] ^= 1),
+            ("another temporary key", |_, t, _, _| t[0] ^= 1),
+            ("another token", |_, _, k, _| k[0] ^= 1),
+            ("another key", |_, _, _, l| l[0] ^= 1),
+        ];
+        for (what, bend) in cases {
+            let (pairing, ticket, temporary, long, _) = browser();
+            let (mut i, mut t, mut k, mut l) = (
+                *issuer().as_bytes(),
+                *temporary.as_bytes(),
+                token_of(&ticket),
+                *long.public().as_bytes(),
+            );
+            bend(&mut i, &mut t, &mut k, &mut l);
+            let mut message = PAIR_KEY_DOMAIN.to_vec();
+            for part in [&i[..], &t[..], &k[..], &l[..]] {
+                message.extend_from_slice(part);
+            }
+            let sig = long.sign(&message);
+            let caller = door(
+                &pairing,
+                temporary,
+                PAIR_KEY_METHOD,
+                ticket.token.as_bytes(),
+            )
+            .unwrap();
+            let refused = call(
+                &pairing,
+                caller,
+                PAIR_KEY_METHOD,
+                pair_key_args(&long.public(), &sig),
+            );
+            assert!(refused.is_err(), "{what}");
+            assert!(!pairing.peers().contains(&long.public()), "{what}");
+            assert!(!pairing.carries(&temporary), "{what}: spent");
+        }
+    }
+
+    #[test]
+    fn the_signature_is_over_the_domain_string() {
+        let (pairing, ticket, temporary, long, _) = browser();
+        let message = pair_key_message(
+            &issuer(),
+            &temporary,
+            ticket.token.as_bytes(),
+            &long.public(),
+        );
+        let sig = long.sign(&message[PAIR_KEY_DOMAIN.len()..]);
+        let caller = door(
+            &pairing,
+            temporary,
+            PAIR_KEY_METHOD,
+            ticket.token.as_bytes(),
+        )
+        .unwrap();
+        assert!(call(
+            &pairing,
+            caller,
+            PAIR_KEY_METHOD,
+            pair_key_args(&long.public(), &sig)
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn a_signature_by_another_key_proves_nothing() {
+        let (pairing, ticket, temporary, long, _) = browser();
+        let other = NodeKey::generate();
+        let sig = other.sign(&pair_key_message(
+            &issuer(),
+            &temporary,
+            ticket.token.as_bytes(),
+            &long.public(),
+        ));
+        let caller = door(
+            &pairing,
+            temporary,
+            PAIR_KEY_METHOD,
+            ticket.token.as_bytes(),
+        )
+        .unwrap();
+        assert!(call(
+            &pairing,
+            caller,
+            PAIR_KEY_METHOD,
+            pair_key_args(&long.public(), &sig)
+        )
+        .is_err());
+        assert!(!pairing.peers().contains(&long.public()));
+    }
+
+    #[test]
+    fn the_long_term_key_cannot_be_the_temporary_one() {
+        let (pairing, ticket, temporary, _, _) = browser();
+        let own = ticket.key.as_ref().unwrap();
+        let sig = own.sign(&pair_key_message(
+            &issuer(),
+            &temporary,
+            ticket.token.as_bytes(),
+            &temporary,
+        ));
+        let caller = door(
+            &pairing,
+            temporary,
+            PAIR_KEY_METHOD,
+            ticket.token.as_bytes(),
+        )
+        .unwrap();
+        assert!(call(
+            &pairing,
+            caller,
+            PAIR_KEY_METHOD,
+            pair_key_args(&temporary, &sig)
+        )
+        .is_err());
+        assert!(!pairing.peers().contains(&temporary));
+    }
+
+    #[test]
+    fn pair_key_refuses_malformed_arguments() {
+        let (pairing, ticket, temporary, long, sig) = browser();
+        let caller = door(
+            &pairing,
+            temporary,
+            PAIR_KEY_METHOD,
+            ticket.token.as_bytes(),
+        )
+        .unwrap();
+        let short = Value::Map(vec![
+            (
+                Value::Text("key".into()),
+                Value::Bytes(long.public().as_bytes()[..31].to_vec()),
+            ),
+            (Value::Text("sig".into()), Value::Bytes(sig.to_vec())),
+        ]);
+        assert!(matches!(
+            call(&pairing, caller, PAIR_KEY_METHOD, short),
+            Err(AppError::BadArgs(_))
+        ));
+    }
+
+    #[test]
+    fn a_caller_without_the_doors_claims_cannot_use_pair_key() {
+        let (pairing, _, temporary, long, sig) = browser();
+        let caller = Caller {
+            origin: Origin::Peer(temporary),
+            claims: Value::Null,
+        };
+        assert!(call(
+            &pairing,
+            caller,
+            PAIR_KEY_METHOD,
+            pair_key_args(&long.public(), &sig)
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn a_temporary_key_is_carried_only_while_its_ticket_is_live() {
+        let pairing = Pairing::new(PeerSet::new());
+        let addr = PeerAddr::new(issuer());
+
+        let expired = pairing.issue_with_key(addr.clone(), Duration::ZERO);
+        assert!(!pairing.carries(&expired.key.unwrap().public()), "expired");
+
+        let revoked = pairing.issue_with_key(addr.clone(), Duration::from_secs(60));
+        let key = revoked.key.as_ref().unwrap().public();
+        assert!(pairing.carries(&key));
+        assert!(pairing.revoke(&revoked));
+        assert!(!pairing.carries(&key), "revoked");
+
+        let all = pairing.issue_with_key(addr.clone(), Duration::from_secs(60));
+        let key = all.key.as_ref().unwrap().public();
+        pairing.revoke_all();
+        assert!(!pairing.carries(&key), "all revoked");
+
+        let kept = pairing.issue_with_key(addr, Duration::from_secs(60));
+        let key = kept.key.as_ref().unwrap().public();
+        assert!(
+            !Pairing::new(pairing.peers().clone()).carries(&key),
+            "a restart"
+        );
+        assert!(
+            !pairing.carries(&NodeKey::generate().public()),
+            "a stranger"
+        );
+    }
+
+    #[test]
+    fn a_browser_ticket_lives_an_hour_at_most() {
+        let pairing = Pairing::new(PeerSet::new());
+        let ticket = pairing.issue_with_key(PeerAddr::new(issuer()), Duration::from_secs(86_400));
+        let expires = pairing.tokens()[&ticket.token].expires;
+        assert!(expires <= Instant::now() + MAX_KEYED_TTL);
+        let ordinary = pairing.issue(PeerAddr::new(issuer()), Duration::from_secs(86_400));
+        assert!(pairing.tokens()[&ordinary.token].expires > Instant::now() + MAX_KEYED_TTL);
     }
 }

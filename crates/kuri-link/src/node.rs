@@ -619,6 +619,11 @@ impl Node {
         PeerId::from_iroh(self.endpoint.id())
     }
 
+    /// This node's secret key, for signing on its behalf.
+    pub(crate) fn key(&self) -> NodeKey {
+        NodeKey::from_iroh(self.endpoint.secret_key().clone())
+    }
+
     /// Everything iroh currently knows about how to reach this node.
     pub fn addr(&self) -> PeerAddr {
         PeerAddr::from_iroh(&self.endpoint.addr())
