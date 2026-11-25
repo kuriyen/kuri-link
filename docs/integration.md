@@ -401,6 +401,16 @@ for (PeerAddr? now; (now = await updates.next()) != null;) {
 Pairing goes one way: the back end learns the device's key, and the device
 keeps the back end's address. Two nodes that serve each other pair twice.
 
+**A device that reaches the back end only through a relay**, such as a web
+page, needs a ticket with a temporary key: `Pairing::issue_with_key` on the
+back end, `pair browser` on the gateway. `node.pair` redeems it the same way,
+through a short-lived node bound to the temporary key, and pairs the node's
+own key. Such a ticket pairs from anywhere the relay reaches, so keep it
+short-lived, and in a link put it after the `#` and remove it from the
+address bar with `history.replaceState` once the page has read it. See
+[design.md](design.md#pairing-through-a-relay-tickets-with-a-temporary-key)
+for what it can and cannot do.
+
 **QR codes.** Any decoder works; the ticket's text uses only characters of the
 QR alphanumeric mode, and reading it back ignores case and whitespace. Accept
 only text that starts with `KURI-LINK:`. `examples/app` decodes on the device

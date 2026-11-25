@@ -135,6 +135,64 @@ What keeps it tight:
 - **One way.** The back end learns the front end's key; the front end keeps the
   address `Node::pair` returns. Two nodes that serve each other pair twice.
 
+### Pairing through a relay: tickets with a temporary key
+
+A device that reaches the back end only through a relay, such as a web page,
+cannot redeem an ordinary ticket where the relay carries only paired keys (see
+[One gateway for a home](#one-gateway-for-a-home)): it is refused before it
+gets to the door. For such a device the back end issues a ticket with a
+temporary key, `Pairing::issue_with_key(addr, ttl)`:
+
+1. **Issue.** The back end makes a one-time key pair for the ticket and puts
+   its secret half in the ticket as `tkey`. It keeps only the public half,
+   with the token, in memory. While the ticket is live, `Pairing::carries`
+   says yes to that key, so a relay that asks the back end carries it. The
+   TTL is capped at an hour.
+2. **Redeem.** The device binds a short-lived node to the temporary key and
+   the ticket's relays, dials the back end, and calls `pair-key` on the
+   application `pair`, with the token as its credential and its own
+   long-term key and signature as arguments. `Node::pair` does this by
+   itself for a ticket with a key, and shuts that node down after.
+3. **Admit.** The back end adds the long-term key. The temporary key is void
+   from then on: never paired, no longer carried, its token spent.
+
+```
+map       = {… as above …, "tkey": bytes(32)?}     the temporary secret key
+pair-key  = args {"key": bytes(32), "sig": bytes(64)}, credential = token
+signed    = "kuri-link/pair-key/v1" 0x00 ‖ issuer id (32) ‖ temporary public key (32)
+            ‖ token (16) ‖ long-term public key (32)      Ed25519, by the long-term key
+```
+
+- **Compatible.** `v` stays 1. A reader before `tkey` ignores it and redeems
+  the ticket the ordinary way, with its own key, where it can reach the back
+  end; that too spends the ticket and voids the temporary key.
+- **The temporary key opens one door, once.** It is admitted to `pair-key`
+  alone, with its own ticket's token, and never to `pair`, which would make
+  it a lasting identity. Every other application, here and on any other
+  node, refuses it as it refuses any key not paired with it.
+- **The signature means one thing.** It names the issuer, so it is worthless
+  at another back end; the temporary key and the token, so it is worthless
+  with another ticket; and the key it proves. A refused signature still spends
+  the ticket.
+- **A relay asks on connect.** A temporary key already connected to the relay
+  keeps that connection after its ticket is spent or expires, until it
+  reconnects. Every node refuses its requests meanwhile, as they refuse an
+  unpaired device's.
+- **A live ticket is worth more.** It pairs from anywhere the relay reaches,
+  not only next to the screen that shows it, so whoever sees it first can
+  pair. Keep it short-lived and pass it as a secret. **In a link, the ticket
+  goes after the `#`**, which a browser never sends to the server that serves
+  the page, so it stays out of that server's logs and out of `Referer`; the
+  page reads it and removes it from the address bar and the history with
+  `history.replaceState`. After it is redeemed, the ticket is worth nothing.
+- **The long-term key in a browser is extractable.** Kuri Link in WebAssembly
+  needs the key's raw bytes, so the page cannot keep it as a non-extractable
+  WebCrypto key; it stores the bytes where the page can read them. Script
+  injected into the page's origin can read them too and become that device.
+  So who serves the page, and from which origin, is part of the security
+  model, not only of deployment: the origin should serve that page alone,
+  with a strict content security policy.
+
 ## Reaching a back end from outside
 
 A home back end is behind the home router's NAT, and its public IP is not
@@ -234,7 +292,9 @@ with ALPN kuri-link/1/<app>    pairing and authorizer       and register their a
   pairing a phone at home is all it takes for the relay to carry it outside,
   and nobody keeps a list of keys. The relay sees only a key, not a ticket,
   so a phone not yet paired is not carried: it pairs over the home network,
-  next to the code it scans.
+  next to the code it scans. A device that has no other way in, such as a web
+  page, gets a ticket with a temporary key, which the relay carries while the
+  ticket is live (see [Pairing through a relay](#pairing-through-a-relay-tickets-with-a-temporary-key)).
 - **An app name belongs to one back end.** The gateway records which back end
   key first registered each app. A restarted back end, same key, replaces its
   own registration; another key is refused that name until the owner unpairs
@@ -379,5 +439,9 @@ does not find the gateway until its address is given again.
 - Typed Dart clients generated from Rust service definitions. Today the Dart
   side calls by method name with CBOR bytes.
 - A server-streaming helper. Today it is built on `open`.
-- Browser front ends. These could only ever go through a relay, because browsers
-  cannot open raw UDP.
+- Browser front ends. Their pairing is here (tickets with a temporary key), but
+  the library does not yet build for WebAssembly. A page can only ever go
+  through a relay, because browsers cannot open raw UDP.
+- Device names in pairing, so a list of paired devices or an unpair screen can
+  show more than a key prefix. A paired browser is listed among the phones and
+  looks like one, which is one more reason for them.

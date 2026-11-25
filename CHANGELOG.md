@@ -20,6 +20,31 @@ depend on a tag.
   `KURI-LINK:` followed by base32. Peer files and tickets written by 0.1.0 still
   read in later releases.
 
+## Unreleased
+
+### `kuri-link`
+
+- **Pairing through a relay, for a device that has no other way in, such as
+  a web page.** `Pairing::issue_with_key` issues a ticket with a temporary
+  key (`tkey`), good for an hour at most. The device connects as that key,
+  which `Pairing::carries` tells a relay to carry while the ticket is live,
+  and calls the new method `pair-key` to pair its own long-term key, proven
+  by an Ed25519 signature over the issuer, the temporary key, the token and
+  the key. The temporary key is admitted to `pair-key` alone, once, and is
+  never paired; `pair` refuses it. `Node::pair` redeems such a ticket by
+  itself. Ticket text stays version 1: readers before it ignore `tkey` and
+  redeem the ticket the ordinary way.
+- `NodeKey::sign` and `PeerId::verify`.
+- **Breaking:** `Ticket` has a new public field, `key`. Code that builds a
+  `Ticket` with a struct literal adds `key: None`.
+
+### `kuri-link-gateway`
+
+- `pair browser` issues a ticket with a temporary key, and the relay access
+  check (`--relay-access`) carries that key while the ticket is live. `pair
+  phone` is unchanged: a phone still pairs where it reaches the gateway
+  without the relay. A paired browser is listed among the phones.
+
 ## 0.3.3 — 2026-11-14
 
 - **`kuri-link` is published to crates.io.** `kuri-link-ffi`, the gateway and
