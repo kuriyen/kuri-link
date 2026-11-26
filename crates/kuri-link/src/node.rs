@@ -1,16 +1,26 @@
 //! A node: one iroh endpoint that can serve applications and call others.
 
-use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::SocketAddr;
+#[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
+use std::net::{Ipv4Addr, Ipv6Addr};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::Duration;
+#[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
+use std::time::{Instant, SystemTime};
+
+#[cfg(all(target_family = "wasm", target_os = "unknown"))]
+use n0_future::time::{Instant, SystemTime};
 
 use ciborium::Value;
+#[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
+use iroh::endpoint::BindOpts;
 use iroh::endpoint::{
-    presets, BindOpts, ConnectError, ConnectingError, Connection, ConnectionError,
-    PortmapperConfig, QuicTransportConfig, TransportErrorCode, VarInt,
+    presets, ConnectError, ConnectingError, Connection, ConnectionError, PortmapperConfig,
+    QuicTransportConfig, TransportErrorCode, VarInt,
 };
 use iroh::protocol::{AcceptError, ProtocolHandler, Router};
 use iroh::{Endpoint, RelayMode, TransportAddr, Watcher};
+#[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
 use iroh_mdns_address_lookup::MdnsAddressLookup;
 use serde::de::DeserializeOwned;
 use serde::Serialize;
@@ -47,6 +57,7 @@ pub const ADDR_METHOD: &str = "kuri-link.addr";
 pub const RESERVED_PREFIX: &str = "kuri-link.";
 
 /// The DNS-SD service a node announces itself under on the local network.
+#[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
 const MDNS_SERVICE: &str = "kuri-link";
 
 /// The shortest gap between two of a back end's address updates, however
@@ -449,7 +460,13 @@ impl NodeBuilder {
             }
             Relays::PublicDefault => builder.relay_mode(RelayMode::Default),
         };
+        #[cfg(all(target_family = "wasm", target_os = "unknown"))]
+        if self.bind.is_some() || self.port.is_some() {
+            return Err(Error::Bind("a browser binds no socket".into()));
+        }
+        #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
         let bind_error = |e: iroh::endpoint::InvalidSocketAddr| Error::Bind(e.to_string());
+        #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
         match (self.bind, self.port) {
             (Some(addr), _) => {
                 // On its own, iroh's bind_addr replaces only the default
@@ -480,6 +497,7 @@ impl NodeBuilder {
             .map_err(|e| Error::Bind(e.to_string()))?;
 
         let on_loopback = self.bind.is_some_and(|addr| addr.ip().is_loopback());
+        #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
         if self.local_discovery && !on_loopback {
             // Added after binding, so that a network without multicast costs
             // discovery and nothing else.
@@ -497,7 +515,7 @@ impl NodeBuilder {
         #[cfg(test)]
         let nat_pmp = self.nat_pmp;
         #[cfg(not(test))]
-        let nat_pmp = None;
+        let nat_pmp: Option<std::net::SocketAddrV4> = None;
         // The router can forward only to an IPv4 socket it can reach: not
         // one on loopback.
         let unmapped = match (self.port_mapping, iroh_maps) {
@@ -505,6 +523,12 @@ impl NodeBuilder {
             (true, true) => "the router forwarded no port",
             (true, false) => "no IPv4 socket that a router can forward to",
         };
+        #[cfg(all(target_family = "wasm", target_os = "unknown"))]
+        let mapper: Option<PortMapper> = {
+            let _ = (maps_own_port, nat_pmp, on_loopback);
+            None
+        };
+        #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
         let mapper = if maps_own_port {
             endpoint
                 .bound_sockets()
@@ -635,6 +659,9 @@ impl Node {
     /// address a peer can dial and is left out; for such a node use
     /// [`Node::addr`], which lists the interfaces' addresses.
     pub fn bound_addr(&self) -> PeerAddr {
+        #[cfg(all(target_family = "wasm", target_os = "unknown"))]
+        let sockets: Vec<SocketAddr> = Vec::new();
+        #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
         let sockets = self.endpoint.bound_sockets();
         let mut addr = PeerAddr::new(self.id());
         for socket in sockets.into_iter().filter(|s| !s.ip().is_unspecified()) {
@@ -653,7 +680,7 @@ impl Node {
     /// [`Node::addr`] all the same, but whether the router's firewall lets
     /// devices outside reach it cannot be seen from inside.
     pub async fn reach(&self, timeout: Duration) -> Reach {
-        let deadline = tokio::time::Instant::now() + timeout;
+        let deadline = n0_future::time::Instant::now() + timeout;
         let mapped = match &self.mapper {
             Some(mapper) => mapper.settled(deadline).await.map(SocketAddr::V4),
             None => Err(self.unmapped.to_string()),
@@ -667,7 +694,8 @@ impl Node {
             // iroh's mapping, if the router grants one, shows up among the
             // node's addresses.
             while own_public(&watch.get()).is_none() {
-                if tokio::time::timeout_at(deadline, watch.updated())
+                let left = deadline.saturating_duration_since(n0_future::time::Instant::now());
+                if n0_future::time::timeout(left, watch.updated())
                     .await
                     .is_err()
                 {
@@ -713,7 +741,7 @@ impl Node {
             dialing: tokio::sync::Mutex::new(()),
             following: Mutex::new(None),
         });
-        tokio::spawn(look_at(Arc::downgrade(&remote)));
+        n0_future::task::spawn(look_at(Arc::downgrade(&remote)));
         Ok(Client {
             inner: Inner::Remote(remote),
             credential: None,
@@ -786,7 +814,7 @@ pub(crate) async fn dial(
     let connect = || async {
         let attempt = endpoint.connect(target.clone(), &alpn);
         let done = if local {
-            match tokio::time::timeout(LOCAL_DIAL, attempt).await {
+            match n0_future::time::timeout(LOCAL_DIAL, attempt).await {
                 Ok(done) => done,
                 Err(_) => return Err(Failure::Unreached("timed out".to_owned())),
             }
@@ -960,7 +988,7 @@ impl Remote {
         }
         let (stop, stopped) = oneshot::channel();
         *following = Some((conn.stable_id(), stop));
-        tokio::spawn(read_addr_updates(
+        n0_future::task::spawn(read_addr_updates(
             Arc::downgrade(self),
             conn.clone(),
             header,
@@ -997,12 +1025,12 @@ async fn unless_silent<T>(
 ) -> Result<T, WireError> {
     let silent = async {
         let mut heard = conn.stats().udp_rx.datagrams;
-        let mut since = tokio::time::Instant::now();
+        let mut since = n0_future::time::Instant::now();
         loop {
-            tokio::time::sleep(Duration::from_secs(1)).await;
+            n0_future::time::sleep(Duration::from_secs(1)).await;
             let now = conn.stats().udp_rx.datagrams;
             if now != heard {
-                (heard, since) = (now, tokio::time::Instant::now());
+                (heard, since) = (now, n0_future::time::Instant::now());
             } else if since.elapsed() >= SILENCE {
                 return;
             }
@@ -1024,7 +1052,7 @@ async fn unless_silent<T>(
 /// for as long as the remote is in use.
 async fn look_at(remote: Weak<Remote>) {
     loop {
-        tokio::time::sleep(LOOK).await;
+        n0_future::time::sleep(LOOK).await;
         let Some(remote) = remote.upgrade() else {
             return;
         };
@@ -1384,7 +1412,7 @@ impl Client {
                     .await
                     .map_err(|e| CallError::Fault(fault_of(e)))?;
                 let (ours, theirs) = Duplex::pipe(LOCAL_PIPE);
-                tokio::spawn(run(theirs));
+                n0_future::task::spawn(run(theirs));
                 Ok(ours)
             }
             Inner::Remote(remote) => {
@@ -1459,7 +1487,7 @@ fn own_addr(endpoint: &Endpoint, relays: Arc<[RelayUrl]>) -> watch::Receiver<Pee
     let mut iroh_addr = endpoint.watch_addr();
     let (tx, rx) = watch::channel(own(&iroh_addr.get()));
     let closed = endpoint.closed();
-    tokio::spawn(async move {
+    n0_future::task::spawn(async move {
         let follow = async {
             while let Ok(addr) = iroh_addr.updated().await {
                 tx.send_if_modified(|known| {
@@ -1492,7 +1520,7 @@ impl ProtocolHandler for AppHandler {
         while let Ok((send, recv)) = conn.accept_bi().await {
             let this = self.clone();
             let conn = conn.clone();
-            tokio::spawn(async move {
+            n0_future::task::spawn(async move {
                 if let Err(e) = this.serve_stream(peer, &conn, send, recv).await {
                     tracing::debug!(app = %this.app, peer = %peer.fmt_short(), error = %e, "request failed");
                 }
@@ -1647,7 +1675,7 @@ impl AppHandler {
                 _ = &mut until => break,
             }
             tokio::select! {
-                _ = tokio::time::sleep(ADDR_UPDATE_GAP) => {}
+                _ = n0_future::time::sleep(ADDR_UPDATE_GAP) => {}
                 _ = send.stopped() => return Ok(()),
                 _ = &mut until => break,
             }

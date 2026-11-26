@@ -16,7 +16,7 @@ crate-type = ["lib", "cdylib", "staticlib"]
 kuri-link = { path = "../kuri-link" }
 ciborium.workspace = true
 flutter_rust_bridge.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "time"] }
 
 [lints.rust]
 # flutter_rust_bridge marks its expansion pass with this cfg.

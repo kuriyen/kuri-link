@@ -15,13 +15,21 @@ tokio.workspace = true
 ciborium.workspace = true
 data-encoding.workspace = true
 getrandom.workspace = true
-igd-next.workspace = true
-iroh-mdns-address-lookup.workspace = true
-netwatch.workspace = true
 serde.workspace = true
 serde_bytes.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
+n0-future.workspace = true
+
+# What only a native host can do: port mapping, LAN discovery, watching the
+# network, and tokio's threaded runtime. A browser reaches peers through a
+# relay and has none of these.
+[target.'cfg(not(all(target_family = "wasm", target_os = "unknown")))'.dependencies]
+iroh = { workspace = true, features = ["metrics", "fast-apple-datapath", "portmapper"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "time"] }
+igd-next.workspace = true
+iroh-mdns-address-lookup.workspace = true
+netwatch.workspace = true
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["io-util"] }

@@ -1,4 +1,6 @@
 [toolchain]
 channel = "1.97.0"
 components = ["rustfmt", "clippy"]
+# The library and examples/browser also build for a web page.
+targets = ["wasm32-unknown-unknown"]
 profile = "minimal"

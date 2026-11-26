@@ -31,7 +31,7 @@ in [`design.md`](design.md).
 | macOS, Apple silicon | Works. The Rust tests and the Dart package's tests pass, and `examples/app` builds, for both architectures in release, and runs; its integration test passes with the back end in process and in another process over loopback. |
 | iOS | Runs on the simulator. `examples/app` builds for devices and the simulator, and its integration test passes on the simulator with the back end in process and in another process over loopback; no device has run it yet. Needs libc pinned for now (step 2). |
 | Windows | Not yet. Nothing here builds or bundles the native library for it, and nothing has been tested on it. |
-| Web | Not yet. A browser cannot open raw UDP, so a web front end could only ever reach its back end through a relay. |
+| Web (`wasm32-unknown-unknown`) | Works in Chrome through a relay only, since a page cannot open raw UDP. The library builds without port mapping, mDNS or network watching there. `examples/browser` pairs with a browser ticket, calls and streams through a relay that carries only paired keys; tested in headless Chrome against a local relay. A Flutter web front end, where a page keeps its key, and who serves the page are not settled yet. |
 
 ## Versions
 
@@ -410,6 +410,15 @@ short-lived, and in a link put it after the `#` and remove it from the
 address bar with `history.replaceState` once the page has read it. See
 [design.md](design.md#pairing-through-a-relay-tickets-with-a-temporary-key)
 for what it can and cannot do.
+
+**Pair first, then bind to the relay.** A relay that carries only paired keys
+refuses a node that connects before its key is paired, and after pairing that
+node's first call waits on its relay reconnect backoff. So a device that
+reaches its back end only through a relay pairs with a node that binds to no
+relay (pairing needs only its key to sign with; the short-lived node of the
+temporary key does the relay work), then builds its node with the relays of
+the address `pair` returned. `examples/browser` does exactly this. Connecting
+first and pairing later is not tested, and not advised.
 
 **QR codes.** Any decoder works; the ticket's text uses only characters of the
 QR alphanumeric mode, and reading it back ignores case and whitespace. Accept

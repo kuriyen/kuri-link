@@ -21,9 +21,9 @@ use ciborium::Value;
 use iroh::endpoint::{Connection, Incoming, RecvStream, SendStream, VarInt};
 use iroh::protocol::ProtocolHandler;
 use iroh::Endpoint;
+use n0_future::task::JoinSet;
 use serde::Deserialize;
 use tokio::sync::{oneshot, watch};
-use tokio::task::JoinSet;
 
 use crate::addr::PeerId;
 use crate::hooks::{AuthRequest, Caller};
@@ -234,7 +234,7 @@ impl Gateway {
         let gateway = self.clone();
         let registering = conn.clone();
         let claimed =
-            tokio::task::spawn_blocking(move || gateway.claim(back_end, &apps, registering))
+            crate::rt::spawn_blocking(move || gateway.claim(back_end, &apps, registering))
                 .await
                 .unwrap_or_else(|e| Err(Fault::new(FaultCode::App, e.to_string())));
         let id = match claimed {
@@ -517,7 +517,7 @@ async fn pipe(from: &mut RecvStream, to: &mut SendStream) -> Result<(), WireErro
 /// when it starts, because a gateway's grow as back ends register new ones.
 pub(crate) struct Acceptor {
     stop: Option<oneshot::Sender<()>>,
-    task: tokio::task::JoinHandle<()>,
+    task: n0_future::task::JoinHandle<()>,
 }
 
 impl Acceptor {
@@ -534,7 +534,7 @@ impl Acceptor {
             .map(|handler| (crate::alpn(&handler.app), handler))
             .collect();
         let (stop, stopped) = oneshot::channel();
-        let task = tokio::spawn(accept(
+        let task = n0_future::task::spawn(accept(
             endpoint,
             gateway,
             Arc::new(handlers),
@@ -582,7 +582,7 @@ async fn accept(
     };
     let release = || {
         let gateway = gateway.clone();
-        tokio::task::spawn_blocking(move || gateway.release_unpaired())
+        crate::rt::spawn_blocking(move || gateway.release_unpaired())
     };
     let mut names = gateway.inner.names.subscribe();
     let mut back_ends = gateway.inner.back_ends.peers().changes();

@@ -1968,12 +1968,25 @@ dependencies = [
  "iroh",
  "iroh-mdns-address-lookup",
  "iroh-relay",
+ "n0-future",
  "netwatch",
  "serde",
  "serde_bytes",
  "thiserror 2.0.21",
  "tokio",
  "tracing",
+]
+
+[[package]]
+name = "kuri-link-browser"
+version = "0.3.3"
+dependencies = [
+ "console_error_panic_hook",
+ "js-sys",
+ "kuri-link",
+ "tokio",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
 ]
 
 [[package]]

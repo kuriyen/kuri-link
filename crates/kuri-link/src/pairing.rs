@@ -492,7 +492,7 @@ impl Service for PairService {
             };
             // The set may write a file and sync it; keep that off the runtime.
             let peers = self.peers.clone();
-            let stored = tokio::task::spawn_blocking(move || peers.insert(peer))
+            let stored = crate::rt::spawn_blocking(move || peers.insert(peer))
                 .await
                 .map_err(|e| e.to_string())
                 .and_then(|inserted| inserted.map_err(|e| e.to_string()));

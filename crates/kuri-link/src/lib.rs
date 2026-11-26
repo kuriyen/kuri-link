@@ -39,11 +39,17 @@
 mod addr;
 mod gateway;
 mod hooks;
+mod ip;
 mod local;
 mod node;
 mod pairing;
 mod peers;
+#[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
 mod portmap;
+#[cfg(all(target_family = "wasm", target_os = "unknown"))]
+#[path = "portmap_none.rs"]
+mod portmap;
+mod rt;
 mod service;
 mod uplink;
 mod wire;

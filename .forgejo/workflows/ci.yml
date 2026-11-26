@@ -51,6 +51,11 @@ jobs:
       - name: Tests
         run: cargo test --workspace --offline --locked
 
+      # A web page reaches its back end through a relay only; the library
+      # and the browser example must keep building for it.
+      - name: Clippy for the browser (wasm32)
+        run: cargo clippy -p kuri-link -p kuri-link-browser --target wasm32-unknown-unknown --offline --locked -- -D warnings
+
   # The Dart package against the example back end, linked in and over
   # loopback. The Flutter example needs a display and stays a local check.
   dart:

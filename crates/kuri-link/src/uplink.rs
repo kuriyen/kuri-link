@@ -70,7 +70,7 @@ pub(crate) struct Uplink {
     registration: watch::Receiver<Registration>,
     /// Cuts the wait before dialing again short, as after pairing.
     retry: Arc<Notify>,
-    task: tokio::task::JoinHandle<()>,
+    task: n0_future::task::JoinHandle<()>,
 }
 
 impl Uplink {
@@ -89,7 +89,7 @@ impl Uplink {
             authorizer,
             max_frame,
         });
-        let task = tokio::spawn(run(
+        let task = n0_future::task::spawn(run(
             endpoint,
             back_end,
             gateway_tx,
@@ -186,7 +186,7 @@ async fn run(
         // after WiFi comes back, the wait doubled while it was down would
         // otherwise run on for up to its longest.
         let changed = tokio::select! {
-            _ = tokio::time::sleep(wait) => false,
+            _ = n0_future::time::sleep(wait) => false,
             _ = retry.notified() => false,
             Ok(_) = addrs.updated() => true,
         };
@@ -247,7 +247,7 @@ impl BackEnd {
         }
         registration.send_replace(Registration::Registered);
         tracing::info!(gateway = %conn.remote_id().fmt_short(), "registered with the gateway");
-        let since = tokio::time::Instant::now();
+        let since = n0_future::time::Instant::now();
 
         let id = gateway.borrow().id;
         let addresses = async {
@@ -261,7 +261,7 @@ impl BackEnd {
         let requests = async {
             while let Ok((send, recv)) = conn.accept_bi().await {
                 let this = self.clone();
-                tokio::spawn(async move {
+                n0_future::task::spawn(async move {
                     if let Err(e) = this.serve_forwarded(send, recv).await {
                         tracing::debug!(error = %e, "a forwarded request failed");
                     }
