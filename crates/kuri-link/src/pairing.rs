@@ -91,7 +91,12 @@ impl fmt::Debug for PairToken {
 /// ignores whitespace. Until it is redeemed or expires, the text is a secret:
 /// whoever presents it first can pair. Passed in a link, it belongs after the
 /// `#`, which a browser never sends to a server.
+///
+/// Tickets come from [`Pairing::issue`], [`Pairing::issue_with_key`] and
+/// parsing; more fields may come, so code outside this crate does not build
+/// one field by field. `Debug` shows neither the token nor the key's secret.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct Ticket {
     pub addr: PeerAddr,
     pub token: PairToken,
@@ -660,6 +665,25 @@ mod tests {
         let read: Ticket = KEYED.parse().unwrap();
         assert_eq!(read, keyed());
         assert_eq!(read.key.unwrap().to_bytes(), [0x55; 32]);
+    }
+
+    #[test]
+    fn a_ticket_never_shows_its_secrets_in_debug() {
+        let pairing = Pairing::new(PeerSet::new());
+        let ticket = pairing.issue_with_key(PeerAddr::new(issuer()), Duration::from_secs(60));
+        let shown = format!("{ticket:?} {ticket:#?}").to_lowercase();
+        let token = ticket.token.as_bytes().to_vec();
+        let secret = ticket.key.as_ref().unwrap().to_bytes().to_vec();
+        for bytes in [token, secret] {
+            for form in [
+                data_encoding::HEXLOWER.encode(&bytes),
+                data_encoding::BASE32_NOPAD.encode(&bytes).to_lowercase(),
+                format!("{bytes:?}"),
+            ] {
+                assert!(!shown.contains(&form), "{form} in {shown}");
+            }
+        }
+        assert!(shown.contains(&ticket.key.as_ref().unwrap().public().fmt_short()));
     }
 
     #[test]

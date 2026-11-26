@@ -48,7 +48,9 @@ impl PeerId {
     }
 
     /// Whether `signature` is this key's Ed25519 signature over `message`,
-    /// checked strictly (no malleable or small-order forms).
+    /// checked strictly: iroh's `PublicKey::verify` calls ed25519-dalek's
+    /// `verify_strict`, which refuses a small-order key or `R` and a
+    /// non-canonical `s`. The tests below pin the small-order case.
     pub fn verify(&self, message: &[u8], signature: &[u8; 64]) -> bool {
         self.0
             .verify(message, &iroh::Signature::from_bytes(signature))
@@ -313,6 +315,31 @@ impl From<PeerId> for PeerAddr {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_signature_checks_against_its_own_key_and_message() {
+        let key = NodeKey::from_bytes(&[3; 32]);
+        let sig = key.sign(b"message");
+        assert!(key.public().verify(b"message", &sig));
+        assert!(!key.public().verify(b"another message", &sig));
+        assert!(!NodeKey::from_bytes(&[4; 32])
+            .public()
+            .verify(b"message", &sig));
+    }
+
+    #[test]
+    fn a_small_order_key_verifies_nothing() {
+        // The identity point: with R the identity and s zero, the plain
+        // Ed25519 equation [s]B = R + [h]A holds for every message. A strict
+        // check refuses it.
+        let mut identity = [0u8; 32];
+        identity[0] = 1;
+        let mut sig = [0u8; 64];
+        sig[..32].copy_from_slice(&identity);
+        let key = PeerId::from_bytes(&identity).expect("a point, if a weak one");
+        assert!(!key.verify(b"anything", &sig));
+        assert!(!key.verify(b"", &sig));
+    }
 
     #[test]
     fn an_address_reads_back_from_its_text() {

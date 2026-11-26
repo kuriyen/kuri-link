@@ -35,8 +35,11 @@ depend on a tag.
   itself. Ticket text stays version 1: readers before it ignore `tkey` and
   redeem the ticket the ordinary way.
 - `NodeKey::sign` and `PeerId::verify`.
-- **Breaking:** `Ticket` has a new public field, `key`. Code that builds a
-  `Ticket` with a struct literal adds `key: None`.
+- **Breaking, so the next release is 0.4.0:** `Ticket` has a new public
+  field, `key`, and is `#[non_exhaustive]`, so later fields will not break
+  code again. Code outside the crate gets a ticket from `Pairing::issue`,
+  `Pairing::issue_with_key` or parsing its text, and can no longer build one
+  with a struct literal; it can still read and set its fields.
 
 ### `kuri-link-gateway`
 
