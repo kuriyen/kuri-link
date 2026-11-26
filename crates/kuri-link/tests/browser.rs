@@ -168,18 +168,29 @@ async fn a_browser_pairs_through_the_relay_and_its_temporary_key_reaches_nothing
     assert!(denied(echo_at(&intruder, &home_addr, APP).await));
     assert!(denied(echo_at(&intruder, &elsewhere_addr, APP).await));
 
-    // The browser pairs its own key, and reaches the back end through the
-    // relay.
-    let browser = relayed(NodeKey::generate(), &url).await;
-    assert!(!carried.admits(&browser.id()), "not before it pairs");
-    browser
-        .pair(&ticket)
+    // The browser pairs its own key, through the relay. Its own node only
+    // signs: `pair` goes through a node bound to the temporary key. So it
+    // has no relay of its own here, and is not refused by the relay first
+    // and left waiting on a reconnect, as a node that connects before it is
+    // paired would be.
+    let key = NodeKey::generate();
+    assert!(!carried.admits(&key.public()), "not before it pairs");
+    let signer = Node::builder()
+        .secret_key(key.clone())
+        .relays(Relays::None)
+        .bind_addr(loopback())
+        .bind()
         .await
-        .expect("pairs through the relay");
-    assert!(phones.peers().contains(&browser.id()));
+        .unwrap();
+    signer.pair(&ticket).await.expect("pairs through the relay");
+    signer.shutdown().await;
+    assert!(phones.peers().contains(&key.public()));
     assert!(!phones.peers().contains(&temporary.public()));
-    assert!(carried.admits(&browser.id()), "carried once paired");
+    assert!(carried.admits(&key.public()), "carried once paired");
     assert!(!carried.admits(&temporary.public()), "void once redeemed");
+
+    // Once paired, it reaches the back end through the relay.
+    let browser = relayed(key, &url).await;
     let reply = echo_at(&browser, &home_addr, APP).await.unwrap();
     assert_eq!(
         reply,
