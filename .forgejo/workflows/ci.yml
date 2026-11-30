@@ -33,9 +33,6 @@ jobs:
           # rust-toolchain.toml is the only pin; this is a no-op when the
           # toolchain it names is already installed.
           rustup toolchain install
-          # A toolchain already on the runner is not given the targets the
-          # file adds later; ask for them.
-          rustup target add wasm32-unknown-unknown
           rustup show active-toolchain
           rustc --version
           rustfmt --version
