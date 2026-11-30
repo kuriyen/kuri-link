@@ -40,6 +40,12 @@ depend on a tag.
   code again. Code outside the crate gets a ticket from `Pairing::issue`,
   `Pairing::issue_with_key` or parsing its text, and can no longer build one
   with a struct literal; it can still read and set its fields.
+- **Builds for a web page (`wasm32-unknown-unknown`).** A page cannot send
+  UDP, so there it reaches its peers through a relay only, and leaves out
+  port mapping, mDNS and network watching; spawning and timers go through
+  `n0-future`. A page pairs first, with a node bound to no relay, then binds
+  its node to the relays of the address `pair` returned. Native targets keep
+  iroh's default features and behave as before.
 
 ### `kuri-link-gateway`
 
@@ -47,6 +53,13 @@ depend on a tag.
   check (`--relay-access`) carries that key while the ticket is live. `pair
   phone` is unchanged: a phone still pairs where it reaches the gateway
   without the relay. A paired browser is listed among the phones.
+
+### Examples
+
+- `examples/browser`: a page in Chrome that pairs by a browser ticket read
+  from after the `#`, then calls and streams through a relay, with a
+  harness that runs it end to end on loopback under a strict
+  Content-Security-Policy.
 
 ## 0.3.3 — 2026-11-14
 
