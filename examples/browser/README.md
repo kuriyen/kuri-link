@@ -42,7 +42,8 @@ CHROME=/path/to/chrome-headless-shell IROH_RELAY=$(command -v iroh-relay) \
   node examples/browser/harness.mjs --bytes 1048576,104857600 --idle 20
 ```
 
-Node 22 or later (it uses the built-in `WebSocket`).
+Node 22 or later (it uses the built-in `WebSocket`). Chrome runs with its
+sandbox; in a container that cannot give it one, set `CHROME_NO_SANDBOX=1`.
 
 ## What this example does not settle
 

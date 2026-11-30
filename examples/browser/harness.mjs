@@ -169,7 +169,9 @@ async function main() {
   const url = `http://127.0.0.1:${pagePort}/index.html#${ticket}`;
 
   const profile = join(dir, "chrome");
-  const browser = start(chrome, ["--headless", "--no-sandbox", "--remote-debugging-port=0",
+  // Chrome's sandbox stays on unless asked: containers often need it off.
+  const sandbox = process.env.CHROME_NO_SANDBOX ? ["--no-sandbox"] : [];
+  const browser = start(chrome, ["--headless", ...sandbox, "--remote-debugging-port=0",
     `--user-data-dir=${profile}`, "about:blank"], "chrome");
   const wsUrl = await until("Chrome", async () => browser.output().match(/DevTools listening on (ws:\S+)/)?.[1]);
   const port = new URL(wsUrl).port;
