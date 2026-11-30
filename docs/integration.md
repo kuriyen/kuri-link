@@ -31,7 +31,7 @@ in [`design.md`](design.md).
 | macOS, Apple silicon | Works. The Rust tests and the Dart package's tests pass, and `examples/app` builds, for both architectures in release, and runs; its integration test passes with the back end in process and in another process over loopback. |
 | iOS | Runs on the simulator. `examples/app` builds for devices and the simulator, and its integration test passes on the simulator with the back end in process and in another process over loopback; no device has run it yet. Needs libc pinned for now (step 2). |
 | Windows | Not yet. Nothing here builds or bundles the native library for it, and nothing has been tested on it. |
-| Web (`wasm32-unknown-unknown`) | Works in Chrome through a relay only, since a page cannot open raw UDP. The library builds without port mapping, mDNS or network watching there. `examples/browser` pairs with a browser ticket, calls and streams through a relay that carries only paired keys; tested in headless Chrome against a local relay. A Flutter web front end, where a page keeps its key, and who serves the page are not settled yet. |
+| Web (`wasm32-unknown-unknown`) | Works in Chrome through a relay only, since a page cannot open raw UDP. The library builds without port mapping, mDNS or network watching there. `examples/browser` pairs with a browser ticket, calls and streams through a relay that carries only paired keys; tested in headless Chrome against a local relay, by hand: CI only checks that it builds. A Flutter web front end, where a page keeps its key, and who serves the page are not settled yet. |
 
 ## Versions
 
