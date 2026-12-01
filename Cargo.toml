@@ -5,7 +5,6 @@ members = [
     "crates/kuri-link-ffi",
     "crates/kuri-link-gateway",
     "examples/echo",
-    "examples/browser",
 ]
 
 [workspace.package]

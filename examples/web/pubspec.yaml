@@ -1,0 +1,21 @@
+name: kuri_link_web_example
+description: "Kuri Link in a web page: Flutter web, pairing by a browser ticket and calling through a relay."
+publish_to: 'none'
+version: 0.0.1
+
+environment:
+  sdk: ^3.9.2
+
+dependencies:
+  cbor: ^6.5.0
+  flutter:
+    sdk: flutter
+  kuri_link:
+    path: ../../dart
+  web: ^1.1.0
+
+dev_dependencies:
+  flutter_lints: ^6.0.0
+
+flutter:
+  uses-material-design: true

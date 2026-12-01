@@ -52,17 +52,17 @@ jobs:
         run: cargo test --workspace --offline --locked
 
       # A web page reaches its back end through a relay only; the library
-      # and the browser example must keep building for it.
+      # and the Dart bindings (kuri-link-ffi) must keep building for it.
       # ring compiles C and assembly for wasm32 with clang, which the
       # runner's image may lack.
-      - name: Clippy for the browser (wasm32)
+      - name: Clippy for a web page (wasm32)
         run: |
           if ! command -v clang >/dev/null 2>&1; then
             SUDO=$(command -v sudo || true)
             $SUDO apt-get update -qq
             $SUDO apt-get install -y -qq clang
           fi
-          cargo clippy -p kuri-link -p kuri-link-browser --target wasm32-unknown-unknown --offline --locked -- -D warnings
+          cargo clippy -p kuri-link -p kuri-link-ffi --target wasm32-unknown-unknown --offline --locked -- -D warnings
 
   # The Dart package against the example back end, linked in and over
   # loopback. The Flutter example needs a display and stays a local check.
@@ -110,7 +110,7 @@ jobs:
         working-directory: dart
         run: |
           dart pub get
-          dart format --output=none --set-exit-if-changed lib/kuri_link.dart test
+          dart format --output=none --set-exit-if-changed lib/kuri_link.dart lib/src/web test
           dart analyze --fatal-infos
 
       - name: Tests

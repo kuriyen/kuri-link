@@ -1978,18 +1978,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "kuri-link-browser"
-version = "0.3.3"
-dependencies = [
- "console_error_panic_hook",
- "js-sys",
- "kuri-link",
- "tokio",
- "wasm-bindgen",
- "wasm-bindgen-futures",
-]
-
-[[package]]
 name = "kuri-link-echo"
 version = "0.3.3"
 dependencies = [

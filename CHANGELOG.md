@@ -47,6 +47,15 @@ depend on a tag.
   its node to the relays of the address `pair` returned. Native targets keep
   iroh's default features and behave as before.
 
+### `kuri-link-ffi` and the Dart package
+
+- **Flutter web.** The bindings build for `wasm32-unknown-unknown` on the
+  stable toolchain (tokio's threaded runtime is now native-only), and
+  `loadWebLibrary` loads that build in a page without evaluating text as
+  code. `LinkNode.startWithKey` starts a node with a 32-byte key the caller
+  keeps, and `newKey` makes one, for a platform with no file of its own to
+  keep it in. Native apps are unchanged.
+
 ### `kuri-link-gateway`
 
 - `pair browser` issues a ticket with a temporary key, and the relay access
@@ -56,10 +65,10 @@ depend on a tag.
 
 ### Examples
 
-- `examples/browser`: a page in Chrome that pairs by a browser ticket read
-  from after the `#`, then calls and streams through a relay, with a
-  harness that runs it end to end on loopback under a strict
-  Content-Security-Policy.
+- `examples/web`: a Flutter web app that pairs by a browser ticket read from
+  after the `#`, then calls and streams through a relay, with a harness that
+  runs it end to end in headless Chrome on loopback under a strict
+  Content-Security-Policy and fails on any page error.
 
 ## 0.3.3 — 2026-11-14
 

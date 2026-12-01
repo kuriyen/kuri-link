@@ -31,7 +31,7 @@ in [`design.md`](design.md).
 | macOS, Apple silicon | Works. The Rust tests and the Dart package's tests pass, and `examples/app` builds, for both architectures in release, and runs; its integration test passes with the back end in process and in another process over loopback. |
 | iOS | Runs on the simulator. `examples/app` builds for devices and the simulator, and its integration test passes on the simulator with the back end in process and in another process over loopback; no device has run it yet. Needs libc pinned for now (step 2). |
 | Windows | Not yet. Nothing here builds or bundles the native library for it, and nothing has been tested on it. |
-| Web (`wasm32-unknown-unknown`) | Works in Chrome through a relay only, since a page cannot open raw UDP. The library builds without port mapping, mDNS or network watching there. `examples/browser` pairs with a browser ticket, calls and streams through a relay that carries only paired keys; tested in headless Chrome against a local relay, by hand: CI only checks that it builds. A Flutter web front end, where a page keeps its key, and who serves the page are not settled yet. |
+| Web (`wasm32-unknown-unknown`) | Works in Chrome through a relay only, since a page cannot open raw UDP. The library and `kuri-link-ffi` build there without port mapping, mDNS or network watching. `examples/web`, a Flutter web app, pairs with a browser ticket, calls and streams through a relay that carries only paired keys, under a strict Content-Security-Policy; tested in headless Chrome against a local relay, by hand: CI only checks that the Rust side builds and lints for the web, and analyzes the Dart side. Where a page keeps its key is the app's to choose (step 2). |
 
 ## Versions
 
@@ -203,6 +203,46 @@ in its entitlements, Debug and Release alike, or its node can neither dial nor
 be reached. iOS, and macOS since version 15, ask the user before an app uses
 the local network; say why in `Info.plist` under
 `NSLocalNetworkUsageDescription`. Loopback needs no permission.
+
+### In a web page
+
+A Flutter web app takes the same Dart package; the native library becomes a
+WebAssembly build of the same crate, which the page serves next to itself.
+Copy `examples/web/build.sh`:
+
+```sh
+cargo build --release -p my-app-ffi --target wasm32-unknown-unknown
+wasm-bindgen --target web --no-typescript --out-dir web/pkg \
+  --out-name kuri_link_ffi target/wasm32-unknown-unknown/release/my_app_ffi.wasm
+flutter build web --release --no-web-resources-cdn --csp
+```
+
+The crate builds on the repository's own stable toolchain, single-threaded:
+not flutter_rust_bridge's `build-web`, whose threaded build (nightly,
+`+atomics`) stalled the first relay handshake of a page for ten seconds and
+needs the page served cross-origin isolated. `wasm-bindgen` (the CLI) must be
+the version of the `wasm-bindgen` crate in your `Cargo.lock`. Keep tokio's
+`rt-multi-thread` feature off the web build (`kuri-link-ffi/Cargo.toml` shows
+how): tokio refuses it on wasm32.
+
+Load it with `loadWebLibrary` instead of opening a file, and start the node
+with a key the page keeps, since a page has no file of its own:
+
+```dart
+await KuriLinkLib.init(externalLibrary: await loadWebLibrary());
+final key = stored ?? newKey(); // 32 bytes: keep them, as a secret
+final node = await LinkNode.startWithKey(key: key, relays: relays);
+```
+
+`loadWebLibrary` imports the glue as a module of the page's own origin and
+evaluates no text as code, so the page can run under
+`script-src 'self' 'wasm-unsafe-eval'`. With `--no-web-resources-cdn` Flutter
+fetches nothing from elsewhere; it does inject two style elements of its own,
+which `examples/web/harness.mjs` allows by hash, with `img-src 'self'` for the
+icon. Nothing more is needed: no `'unsafe-eval'`, no `'unsafe-inline'`, and no
+cross-origin isolation headers. Where the page keeps the key (local storage,
+IndexedDB) is the app's choice; whatever script runs on the page's origin can
+read either, which is why the page should be the only thing on its origin.
 
 ## 3. Choose the back end
 
@@ -417,7 +457,7 @@ node's first call waits on its relay reconnect backoff. So a device that
 reaches its back end only through a relay pairs with a node that binds to no
 relay (pairing needs only its key to sign with; the short-lived node of the
 temporary key does the relay work), then builds its node with the relays of
-the address `pair` returned. `examples/browser` does exactly this. Connecting
+the address `pair` returned. `examples/web` does exactly this. Connecting
 first and pairing later is not tested, and not advised.
 
 **QR codes.** Any decoder works; the ticket's text uses only characters of the
