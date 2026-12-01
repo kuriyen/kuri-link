@@ -27,7 +27,10 @@ iroh = { version = "1.3", default-features = false, features = ["tls-ring"] }
 tokio = { version = "1", features = ["macros", "sync", "io-util"] }
 ciborium = "0.2"
 data-encoding = "2"
-# The Dart package pins the same version; the two must match exactly.
+# The Dart package pins the same version; the two must match exactly. On an
+# upgrade, also check dart/lib/src/web/library_web.dart: it imports
+# flutter_rust_bridge's internal `src/platform_types/_web.dart` for the web
+# `ExternalLibrary`.
 flutter_rust_bridge = "=2.13.0"
 getrandom = "0.4"
 # The versions iroh's own port mapping uses, so nothing new is built.

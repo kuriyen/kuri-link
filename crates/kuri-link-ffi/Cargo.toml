@@ -16,11 +16,13 @@ crate-type = ["lib", "cdylib", "staticlib"]
 kuri-link = { path = "../kuri-link" }
 ciborium.workspace = true
 flutter_rust_bridge.workspace = true
-tokio = { workspace = true, features = ["sync", "io-util", "time"] }
+tokio = { workspace = true, features = ["sync", "io-util"] }
 
-# The native runtime flutter_rust_bridge drives calls on; a web page has none.
+# The native runtime flutter_rust_bridge drives calls on, and its timers. A web
+# page has neither: tokio's timers would fail there at run time, and the
+# library's own go through n0-future.
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
-tokio = { workspace = true, features = ["rt-multi-thread"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "time"] }
 
 [lints.rust]
 # flutter_rust_bridge marks its expansion pass with this cfg.
