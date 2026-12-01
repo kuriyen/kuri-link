@@ -240,7 +240,13 @@ evaluates no text as code, so the page can run under
 fetches nothing from elsewhere; it does inject two style elements of its own,
 which `examples/web/harness.mjs` allows by hash, with `img-src 'self'` for the
 icon. Nothing more is needed: no `'unsafe-eval'`, no `'unsafe-inline'`, and no
-cross-origin isolation headers. Where the page keeps the key (local storage,
+cross-origin isolation headers. One thing such a policy refuses that Flutter
+otherwise does: for a character its bundled fonts lack (CJK, symbols, emoji)
+Flutter fetches a fallback font from Google's font CDN. Either serve those
+fonts from the page's origin (set `fontFallbackBaseUrl` in
+`web/flutter_bootstrap.js` and copy the files the engine names next to the
+page; kuri-pub's front end does) or allow the CDN, which then learns when the
+page is used. Where the page keeps the key (local storage,
 IndexedDB) is the app's choice; whatever script runs on the page's origin can
 read either, which is why the page should be the only thing on its origin.
 
