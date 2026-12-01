@@ -66,7 +66,7 @@ class KuriLinkLib
   String get codegenVersion => '2.13.0';
 
   @override
-  int get rustContentHash => -868064380;
+  int get rustContentHash => 861466244;
 
   static const kDefaultExternalLibraryLoaderConfig =
       ExternalLibraryLoaderConfig(
@@ -133,6 +133,11 @@ abstract class KuriLinkLibApi extends BaseApi {
     bool? localDiscovery,
   });
 
+  Future<LinkNode> crateApiLinkNodeStartWithKey({
+    required List<int> key,
+    required List<String> relays,
+  });
+
   Future<void> crateApiLinkStreamFinish({required LinkStream that});
 
   Future<Uint8List> crateApiLinkStreamRead({
@@ -146,6 +151,8 @@ abstract class KuriLinkLibApi extends BaseApi {
     required LinkStream that,
     required List<int> data,
   });
+
+  Uint8List crateApiNewKey();
 
   Future<LinkClient> crateApiOpenLocal({required String app});
 
@@ -688,6 +695,42 @@ class KuriLinkLibApiImpl extends KuriLinkLibApiImplPlatform
   );
 
   @override
+  Future<LinkNode> crateApiLinkNodeStartWithKey({
+    required List<int> key,
+    required List<String> relays,
+  }) {
+    return handler.executeNormal(
+      NormalTask(
+        callFfi: (port_) {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          sse_encode_list_prim_u_8_loose(key, serializer);
+          sse_encode_list_String(relays, serializer);
+          pdeCallFfi(
+            generalizedFrbRustBinding,
+            serializer,
+            funcId: 16,
+            port: port_,
+          );
+        },
+        codec: SseCodec(
+          decodeSuccessData:
+              sse_decode_Auto_Owned_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerLinkNode,
+          decodeErrorData: sse_decode_link_error,
+        ),
+        constMeta: kCrateApiLinkNodeStartWithKeyConstMeta,
+        argValues: [key, relays],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiLinkNodeStartWithKeyConstMeta =>
+      const TaskConstMeta(
+        debugName: "LinkNode_start_with_key",
+        argNames: ["key", "relays"],
+      );
+
+  @override
   Future<void> crateApiLinkStreamFinish({required LinkStream that}) {
     return handler.executeNormal(
       NormalTask(
@@ -700,7 +743,7 @@ class KuriLinkLibApiImpl extends KuriLinkLibApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 16,
+            funcId: 17,
             port: port_,
           );
         },
@@ -735,7 +778,7 @@ class KuriLinkLibApiImpl extends KuriLinkLibApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 17,
+            funcId: 18,
             port: port_,
           );
         },
@@ -768,7 +811,7 @@ class KuriLinkLibApiImpl extends KuriLinkLibApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 18,
+            funcId: 19,
             port: port_,
           );
         },
@@ -806,7 +849,7 @@ class KuriLinkLibApiImpl extends KuriLinkLibApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 19,
+            funcId: 20,
             port: port_,
           );
         },
@@ -827,6 +870,28 @@ class KuriLinkLibApiImpl extends KuriLinkLibApiImplPlatform
   );
 
   @override
+  Uint8List crateApiNewKey() {
+    return handler.executeSync(
+      SyncTask(
+        callFfi: () {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 21)!;
+        },
+        codec: SseCodec(
+          decodeSuccessData: sse_decode_list_prim_u_8_strict,
+          decodeErrorData: null,
+        ),
+        constMeta: kCrateApiNewKeyConstMeta,
+        argValues: [],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiNewKeyConstMeta =>
+      const TaskConstMeta(debugName: "new_key", argNames: []);
+
+  @override
   Future<LinkClient> crateApiOpenLocal({required String app}) {
     return handler.executeNormal(
       NormalTask(
@@ -836,7 +901,7 @@ class KuriLinkLibApiImpl extends KuriLinkLibApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 20,
+            funcId: 22,
             port: port_,
           );
         },
@@ -862,7 +927,7 @@ class KuriLinkLibApiImpl extends KuriLinkLibApiImplPlatform
         callFfi: () {
           final serializer = SseSerializer(generalizedFrbRustBinding);
           sse_encode_String(ticket, serializer);
-          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 21)!;
+          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 23)!;
         },
         codec: SseCodec(
           decodeSuccessData: sse_decode_peer_addr,

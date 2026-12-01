@@ -8,8 +8,12 @@ import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 import 'package:freezed_annotation/freezed_annotation.dart' hide protected;
 part 'api.freezed.dart';
 
-// These functions are ignored because they are not marked as `pub`: `decode_args`, `from_core`, `new`, `other`, `parse`
+// These functions are ignored because they are not marked as `pub`: `bind`, `decode_args`, `from_core`, `new`, `other`, `parse`
 // These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `assert_fields_are_eq`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `eq`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `from`, `from`
+
+/// A fresh device key for [`LinkNode::start_with_key`]: 32 bytes, the
+/// device's identity to every back end it pairs with. Keep it as a secret.
+Uint8List newKey() => KuriLinkLib.instance.api.crateApiNewKey();
 
 /// The back end a pairing ticket names, read without redeeming the ticket.
 /// An app starts its node with the relays listed here before it pairs, so the
@@ -119,6 +123,18 @@ abstract class LinkNode implements RustOpaqueInterface {
     keyPath: keyPath,
     relays: relays,
     localDiscovery: localDiscovery,
+  );
+
+  /// Starts a node with `key`, 32 bytes from [`new_key`], which the caller
+  /// keeps. For a platform with no file of its own to keep it in, such as a
+  /// web page. A page reaches its back end through relays only, and finds
+  /// nothing by mDNS, so there is no `local_discovery` here.
+  static Future<LinkNode> startWithKey({
+    required List<int> key,
+    required List<String> relays,
+  }) => KuriLinkLib.instance.api.crateApiLinkNodeStartWithKey(
+    key: key,
+    relays: relays,
   );
 }
 

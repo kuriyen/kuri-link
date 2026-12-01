@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use std::str::FromStr;
 
 use flutter_rust_bridge::frb;
-use kuri_link::{CallError, Node, PeerId, RelayUrl, Relays, Ticket, Value};
+use kuri_link::{CallError, Node, NodeKey, PeerId, RelayUrl, Relays, Ticket, Value};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::Mutex;
 
@@ -165,6 +165,25 @@ impl LinkNode {
     ) -> Result<LinkNode, LinkError> {
         let key = kuri_link::load_or_create_key(&PathBuf::from(&key_path))
             .map_err(|e| LinkError::new(format!("key file {key_path}: {e}")))?;
+        LinkNode::bind(key, relays, local_discovery.unwrap_or(false)).await
+    }
+
+    /// Starts a node with `key`, 32 bytes from [`new_key`], which the caller
+    /// keeps. For a platform with no file of its own to keep it in, such as a
+    /// web page. A page reaches its back end through relays only, and finds
+    /// nothing by mDNS, so there is no `local_discovery` here.
+    pub async fn start_with_key(key: Vec<u8>, relays: Vec<String>) -> Result<LinkNode, LinkError> {
+        let key: [u8; 32] = key
+            .try_into()
+            .map_err(|k: Vec<u8>| LinkError::new(format!("a key is 32 bytes, not {}", k.len())))?;
+        LinkNode::bind(NodeKey::from_bytes(&key), relays, false).await
+    }
+
+    async fn bind(
+        key: NodeKey,
+        relays: Vec<String>,
+        local_discovery: bool,
+    ) -> Result<LinkNode, LinkError> {
         let urls = relays
             .iter()
             .map(|r| RelayUrl::from_str(r).map_err(LinkError::other))
@@ -178,7 +197,7 @@ impl LinkNode {
         let inner = Node::builder()
             .secret_key(key)
             .relays(mode)
-            .local_discovery(local_discovery.unwrap_or(false))
+            .local_discovery(local_discovery)
             .bind()
             .await
             .map_err(LinkError::other)?;
@@ -254,6 +273,13 @@ impl LinkNode {
         }
         Ok(LinkClient { inner: client })
     }
+}
+
+/// A fresh device key for [`LinkNode::start_with_key`]: 32 bytes, the
+/// device's identity to every back end it pairs with. Keep it as a secret.
+#[frb(sync)]
+pub fn new_key() -> Vec<u8> {
+    NodeKey::generate().to_bytes().to_vec()
 }
 
 /// The back end a pairing ticket names, read without redeeming the ticket.

@@ -55,3 +55,28 @@ async fn a_front_end_pairs_by_ticket_text_then_calls() {
     let _ = std::fs::remove_file(&key);
     server.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_node_started_with_a_kept_key_is_the_same_device_each_time() {
+    let key = kuri_link_ffi::new_key();
+    assert_eq!(key.len(), 32);
+    let first = LinkNode::start_with_key(key.clone(), Vec::new())
+        .await
+        .unwrap();
+    let id = first.id();
+    first.shutdown().await;
+    let again = LinkNode::start_with_key(key, Vec::new()).await.unwrap();
+    assert_eq!(again.id(), id, "the same key is the same device");
+    again.shutdown().await;
+
+    let other = LinkNode::start_with_key(kuri_link_ffi::new_key(), Vec::new())
+        .await
+        .unwrap();
+    assert_ne!(other.id(), id, "a new key is a new device");
+    other.shutdown().await;
+
+    for len in [0, 31, 33] {
+        let refused = LinkNode::start_with_key(vec![7; len], Vec::new()).await;
+        assert!(refused.is_err(), "a key of {len} bytes is refused");
+    }
+}

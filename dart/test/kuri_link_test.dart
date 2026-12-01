@@ -199,6 +199,35 @@ void main() {
     },
   );
 
+  test(
+    'a node started with a key it was handed is that key\'s device',
+    () async {
+      // How a web page starts its node: it keeps the key, not a file. The
+      // paired device's key file holds the same 32 bytes.
+      final key = await File('${dir.path}/device.key').readAsBytes();
+      final keyed = await LinkNode.startWithKey(key: key, relays: []);
+      expect(keyed.id(), node.id());
+      final client = await keyed.openApp(
+        app: app,
+        backend: Backend.remote(peer: backEnd),
+      );
+      final reply = await client.call(
+        method: 'echo',
+        argsCbor: cbor.encode(CborString('handed')),
+      );
+      expect(cbor.decode(reply), CborString('handed'));
+      await keyed.shutdown();
+
+      final fresh = await LinkNode.startWithKey(key: newKey(), relays: []);
+      expect(fresh.id(), isNot(node.id()));
+      await fresh.shutdown();
+      await expectLater(
+        LinkNode.startWithKey(key: key.sublist(1), relays: []),
+        throwsA(isA<LinkError>()),
+      );
+    },
+  );
+
   test('a ticket pairs one device', () async {
     final other = await LinkNode.start(
       keyPath: '${dir.path}/other.key',
