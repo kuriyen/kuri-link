@@ -1959,7 +1959,7 @@ dependencies = [
 
 [[package]]
 name = "kuri-link"
-version = "0.3.3"
+version = "0.4.0"
 dependencies = [
  "ciborium",
  "data-encoding",
@@ -1979,7 +1979,7 @@ dependencies = [
 
 [[package]]
 name = "kuri-link-echo"
-version = "0.3.3"
+version = "0.4.0"
 dependencies = [
  "iroh-relay",
  "kuri-link",
@@ -1990,7 +1990,7 @@ dependencies = [
 
 [[package]]
 name = "kuri-link-ffi"
-version = "0.3.3"
+version = "0.4.0"
 dependencies = [
  "ciborium",
  "flutter_rust_bridge",
@@ -2000,7 +2000,7 @@ dependencies = [
 
 [[package]]
 name = "kuri-link-gateway"
-version = "0.3.3"
+version = "0.4.0"
 dependencies = [
  "http-body-util",
  "hyper",

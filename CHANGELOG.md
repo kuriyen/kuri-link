@@ -20,7 +20,7 @@ depend on a tag.
   `KURI-LINK:` followed by base32. Peer files and tickets written by 0.1.0 still
   read in later releases.
 
-## Unreleased
+## 0.4.0 — 2026-12-01
 
 ### `kuri-link`
 
