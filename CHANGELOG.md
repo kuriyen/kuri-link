@@ -1,7 +1,8 @@
 # Changelog
 
-Versions are git tags (`vX.Y.Z`). Nothing is published to crates.io or pub.dev;
-depend on a tag.
+Versions are git tags (`vX.Y.Z`). From 0.3.3 on, `kuri-link` is also on
+crates.io; `kuri-link-ffi`, the gateway and the Dart package are not
+published, so an app with a Flutter front end depends on a tag.
 
 ## Compatibility
 
@@ -35,9 +36,9 @@ depend on a tag.
   itself. Ticket text stays version 1: readers before it ignore `tkey` and
   redeem the ticket the ordinary way.
 - `NodeKey::sign` and `PeerId::verify`.
-- **Breaking, so the next release is 0.4.0:** `Ticket` has a new public
-  field, `key`, and is `#[non_exhaustive]`, so later fields will not break
-  code again. Code outside the crate gets a ticket from `Pairing::issue`,
+- **Breaking, hence 0.4.0:** `Ticket` has a new public field, `key`, and is
+  `#[non_exhaustive]`, so later fields will not break code again. Code
+  outside the crate gets a ticket from `Pairing::issue`,
   `Pairing::issue_with_key` or parsing its text, and can no longer build one
   with a struct literal; it can still read and set its fields.
 - **Builds for a web page (`wasm32-unknown-unknown`).** A page cannot send
