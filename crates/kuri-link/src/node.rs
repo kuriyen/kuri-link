@@ -447,6 +447,12 @@ impl NodeBuilder {
         if let Some(key) = self.key {
             builder = builder.secret_key(key.into_iroh());
         }
+        // Until Fuchsia sets its clock, relay certificates look issued in the
+        // future; see relay_tls.
+        #[cfg(target_os = "fuchsia")]
+        {
+            builder = builder.ca_tls_config(crate::relay_tls::ca_tls_config());
+        }
         builder = match self.relays {
             // No relay of its own, but those in the gateway's address can
             // still carry the connection to it: a back end finds a gateway

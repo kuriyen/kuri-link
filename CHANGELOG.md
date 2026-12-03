@@ -21,6 +21,21 @@ published, so an app with a Flutter front end depends on a tag.
   `KURI-LINK:` followed by base32. Peer files and tickets written by 0.1.0 still
   read in later releases.
 
+## Unreleased
+
+### `kuri-link`
+
+- **On Fuchsia, relays work before the system has set its clock.** Fuchsia
+  keeps its UTC clock stopped until it learns the time from the network, which
+  on a board with no battery for its real-time clock takes up to a day after
+  boot. Until then every relay's certificate looked issued in the future, and
+  iroh reached no relay. While the system says its clock has not started, a
+  relay's certificate chain is now checked as of when its certificates were
+  issued: the chain to a trusted root, the signatures and the name are checked
+  as always, but not whether a certificate issued after the clock's reading has
+  expired since. Once the clock starts, certificates are checked against it
+  again. Other platforms are unchanged.
+
 ## 0.4.0 — 2026-12-01
 
 ### `kuri-link`

@@ -31,6 +31,13 @@ igd-next.workspace = true
 iroh-mdns-address-lookup.workspace = true
 netwatch.workspace = true
 
+# Checking relay certificates before the system has set its clock
+# (src/relay_tls.rs).
+[target.'cfg(target_os = "fuchsia")'.dependencies]
+rustls.workspace = true
+
 [dev-dependencies]
 tokio = { workspace = true, features = ["io-util"] }
 iroh-relay.workspace = true
+rustls.workspace = true
+rcgen.workspace = true

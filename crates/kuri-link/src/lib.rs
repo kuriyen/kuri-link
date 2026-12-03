@@ -49,6 +49,8 @@ mod portmap;
 #[cfg(all(target_family = "wasm", target_os = "unknown"))]
 #[path = "portmap_none.rs"]
 mod portmap;
+#[cfg(any(test, target_os = "fuchsia"))]
+mod relay_tls;
 mod rt;
 mod service;
 mod uplink;

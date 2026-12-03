@@ -1970,6 +1970,8 @@ dependencies = [
  "iroh-relay",
  "n0-future",
  "netwatch",
+ "rcgen",
+ "rustls",
  "serde",
  "serde_bytes",
  "thiserror 2.0.21",
