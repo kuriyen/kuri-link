@@ -29,12 +29,15 @@ published, so an app with a Flutter front end depends on a tag.
   keeps its UTC clock stopped until it learns the time from the network, which
   on a board with no battery for its real-time clock takes up to a day after
   boot. Until then every relay's certificate looked issued in the future, and
-  iroh reached no relay. While the system says its clock has not started, a
-  relay's certificate chain is now checked as of when its certificates were
+  iroh reached no relay. While the system says its clock has not started, the
+  certificate chains of the node's relays (its own, and those in its
+  gateway's address) are now checked as of when their certificates were
   issued: the chain to a trusted root, the signatures and the name are checked
-  as always, but not whether a certificate issued after the clock's reading has
-  expired since. Once the clock starts, certificates are checked against it
-  again. Other platforms are unchanged.
+  as always, but not the date, so a certificate issued after the clock's
+  reading is accepted even if it has expired since or is not valid yet. Other
+  services iroh reaches over TLS still wait for the clock. Once it starts, new
+  handshakes are checked against it; a session resumed from before is not
+  checked again. Other platforms are unchanged.
 
 ## 0.4.0 — 2026-12-01
 

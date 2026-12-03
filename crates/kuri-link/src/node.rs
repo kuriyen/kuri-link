@@ -451,7 +451,15 @@ impl NodeBuilder {
         // future; see relay_tls.
         #[cfg(target_os = "fuchsia")]
         {
-            builder = builder.ca_tls_config(crate::relay_tls::ca_tls_config());
+            let mut relays: Vec<iroh::RelayUrl> = match &self.relays {
+                Relays::None => Vec::new(),
+                Relays::Custom(urls) => urls.iter().map(RelayUrl::to_iroh).collect(),
+                Relays::PublicDefault => RelayMode::Default.relay_map().urls(),
+            };
+            if let Some(gateway) = &self.behind {
+                relays.extend(gateway.relays.iter().map(RelayUrl::to_iroh));
+            }
+            builder = builder.ca_tls_config(crate::relay_tls::ca_tls_config(&relays));
         }
         builder = match self.relays {
             // No relay of its own, but those in the gateway's address can

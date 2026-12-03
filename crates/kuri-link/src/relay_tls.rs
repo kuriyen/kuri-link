@@ -10,10 +10,20 @@
 //! So while the system says its clock has not started, a relay's chain is
 //! checked as of the latest `notBefore` that stood in the way, not as of the
 //! clock. The rest is checked as always: the chain to a trusted root, the
-//! signatures, the name. What is given up is the check that the certificate
-//! has not expired since: a certificate issued after the clock's reading is
-//! accepted even if it has expired by now, which the device cannot tell. Once
-//! the clock starts, the next handshake checks against it again.
+//! signatures, the name. What is given up is the date: a certificate issued
+//! after the clock's reading is accepted whatever the date really is, so also
+//! one that has expired since, or one that is not valid yet, which the device
+//! cannot tell.
+//!
+//! Only the relays the node is set up with are checked this way: its own, and
+//! those in the address of the gateway it serves behind, as they were when it
+//! started. Other services iroh reaches over TLS, such as DNS over HTTPS, wait
+//! for the clock, as before.
+//!
+//! Once the clock starts, every new handshake is checked against it. A
+//! session the relay let resume, from a handshake made before, is not checked
+//! again, as resuming never is; it lasts no longer than the relay lets
+//! sessions resume.
 //!
 //! A device whose clock is set never takes this path. Connections between
 //! peers do not depend on it either: iroh authenticates them by key, without
@@ -26,15 +36,29 @@ use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, Server
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{CertificateError, DigitallySignedStruct, DistinguishedName, Error, SignatureScheme};
 
-/// The certificate check for relays on Fuchsia: iroh's own, from its
-/// embedded roots, with the allowance above.
+/// The certificate check for TLS on Fuchsia: iroh's own, from its embedded
+/// roots, with the allowance above for `relays`.
 #[cfg(target_os = "fuchsia")]
-pub(crate) fn ca_tls_config() -> iroh::tls::CaTlsConfig {
+pub(crate) fn ca_tls_config(relays: &[iroh::RelayUrl]) -> iroh::tls::CaTlsConfig {
     use iroh::tls::CaTlsConfig;
-    CaTlsConfig::custom_server_cert_verifier(Arc::new(|provider| {
+    let relays = relay_hosts(relays);
+    CaTlsConfig::custom_server_cert_verifier(Arc::new(move |provider| {
         let inner = CaTlsConfig::embedded().server_cert_verifier(provider)?;
-        Ok(Arc::new(UnsetClockVerifier::new(inner, utc_clock_started)))
+        Ok(Arc::new(UnsetClockVerifier::new(
+            inner,
+            relays.clone(),
+            utc_clock_started,
+        )))
     }))
+}
+
+/// The host names of `relays`, as a server name in a handshake compares.
+fn relay_hosts(relays: &[iroh::RelayUrl]) -> Arc<[String]> {
+    relays
+        .iter()
+        .filter_map(|url| url.host_str())
+        .map(|host| host.trim_end_matches('.').to_ascii_lowercase())
+        .collect()
 }
 
 /// Whether Fuchsia's UTC clock has started, that is, whether the system has
@@ -82,16 +106,34 @@ const MAX_STEPS: usize = 4;
 #[derive(Debug)]
 struct UnsetClockVerifier {
     inner: Arc<dyn ServerCertVerifier>,
+    relays: Arc<[String]>,
     clock_started: fn() -> bool,
     warned: AtomicBool,
 }
 
 impl UnsetClockVerifier {
-    fn new(inner: Arc<dyn ServerCertVerifier>, clock_started: fn() -> bool) -> Self {
+    fn new(
+        inner: Arc<dyn ServerCertVerifier>,
+        relays: Arc<[String]>,
+        clock_started: fn() -> bool,
+    ) -> Self {
         Self {
             inner,
+            relays,
             clock_started,
             warned: AtomicBool::new(false),
+        }
+    }
+
+    fn is_relay(&self, name: &ServerName<'_>) -> bool {
+        match name {
+            ServerName::DnsName(name) => {
+                let name = name.as_ref().trim_end_matches('.');
+                self.relays
+                    .iter()
+                    .any(|relay| relay.eq_ignore_ascii_case(name))
+            }
+            _ => false,
         }
     }
 }
@@ -118,7 +160,11 @@ impl ServerCertVerifier for UnsetClockVerifier {
                 Err(Error::InvalidCertificate(CertificateError::NotValidYetContext {
                     not_before,
                     ..
-                })) if steps < MAX_STEPS && not_before > at && !(self.clock_started)() => {
+                })) if steps < MAX_STEPS
+                    && not_before > at
+                    && self.is_relay(server_name)
+                    && !(self.clock_started)() =>
+                {
                     if !self.warned.swap(true, Ordering::Relaxed) {
                         tracing::warn!(
                             "the system clock is not set yet: relay certificates are \
@@ -177,11 +223,12 @@ mod tests {
 
     const RELAY: &str = "relay.example";
 
-    /// A relay's certificate, the intermediate that issued it, and the root.
+    /// A relay's certificate, the intermediates between it and the root,
+    /// nearest first, and the root.
     struct Chain {
         relay: CertificateDer<'static>,
-        intermediate: CertificateDer<'static>,
-        roots: Vec<CertificateDer<'static>>,
+        intermediates: Vec<CertificateDer<'static>>,
+        root: CertificateDer<'static>,
     }
 
     fn params(names: Vec<String>, years: (i32, i32), ca: bool) -> CertificateParams {
@@ -194,24 +241,32 @@ mod tests {
         params
     }
 
-    fn chain(root: (i32, i32), intermediate: (i32, i32), relay: (i32, i32)) -> Chain {
-        let root =
+    /// A chain valid over the years given: the root's, each intermediate's
+    /// from the root down, and the relay's.
+    fn chain(root: (i32, i32), intermediates: &[(i32, i32)], relay: (i32, i32)) -> Chain {
+        let mut issuer =
             CertifiedIssuer::self_signed(params(vec![], root, true), KeyPair::generate().unwrap())
                 .unwrap();
-        let intermediate = CertifiedIssuer::signed_by(
-            params(vec![], intermediate, true),
-            KeyPair::generate().unwrap(),
-            &root,
-        )
-        .unwrap();
+        let root = issuer.der().clone();
+        let mut below = Vec::new();
+        for years in intermediates {
+            issuer = CertifiedIssuer::signed_by(
+                params(vec![], *years, true),
+                KeyPair::generate().unwrap(),
+                &issuer,
+            )
+            .unwrap();
+            below.push(issuer.der().clone());
+        }
         let key = KeyPair::generate().unwrap();
         let relay = params(vec![RELAY.into()], relay, false)
-            .signed_by(&key, &intermediate)
+            .signed_by(&key, &issuer)
             .unwrap();
+        below.reverse();
         Chain {
             relay: relay.der().clone(),
-            intermediate: intermediate.der().clone(),
-            roots: vec![root.der().clone()],
+            intermediates: below,
+            root,
         }
     }
 
@@ -229,23 +284,41 @@ mod tests {
         false
     }
 
-    fn verify(
+    /// Checks `chain` for the server `name` in `year`, trusting `root`, with
+    /// the allowance for the relays at `relays`.
+    fn verify_with_root(
         chain: &Chain,
+        root: CertificateDer<'static>,
         name: &str,
         year: i32,
+        relays: &[&str],
         clock_started: fn() -> bool,
     ) -> Result<ServerCertVerified, Error> {
-        let inner = CaTlsConfig::custom_roots(chain.roots.clone())
+        let inner = CaTlsConfig::custom_roots([root])
             .server_cert_verifier(iroh::tls::default_provider())
             .unwrap();
-        let verifier = UnsetClockVerifier::new(inner, clock_started);
+        let relays: Vec<iroh::RelayUrl> = relays
+            .iter()
+            .map(|host| format!("https://{host}").parse().unwrap())
+            .collect();
+        let verifier = UnsetClockVerifier::new(inner, relay_hosts(&relays), clock_started);
         verifier.verify_server_cert(
             &chain.relay,
-            std::slice::from_ref(&chain.intermediate),
+            &chain.intermediates,
             &ServerName::try_from(name.to_owned()).unwrap(),
             &[],
             mid(year),
         )
+    }
+
+    fn verify(
+        chain: &Chain,
+        name: &str,
+        year: i32,
+        relays: &[&str],
+        clock_started: fn() -> bool,
+    ) -> Result<ServerCertVerified, Error> {
+        verify_with_root(chain, chain.root.clone(), name, year, relays, clock_started)
     }
 
     fn not_valid_yet(result: Result<ServerCertVerified, Error>) -> bool {
@@ -259,28 +332,65 @@ mod tests {
 
     #[test]
     fn a_set_clock_still_refuses_a_certificate_from_the_future() {
-        let chain = chain((2020, 2040), (2020, 2040), (2030, 2031));
-        assert!(not_valid_yet(verify(&chain, RELAY, 2026, started)));
+        let chain = chain((2020, 2040), &[(2020, 2040)], (2030, 2031));
+        assert!(not_valid_yet(verify(
+            &chain,
+            RELAY,
+            2026,
+            &[RELAY],
+            started
+        )));
     }
 
     #[test]
-    fn an_unset_clock_accepts_a_certificate_from_the_future() {
-        let chain = chain((2020, 2040), (2020, 2040), (2030, 2031));
-        verify(&chain, RELAY, 2026, not_started).unwrap();
+    fn an_unset_clock_accepts_a_relay_certificate_from_the_future() {
+        let chain = chain((2020, 2040), &[(2020, 2040)], (2030, 2031));
+        verify(&chain, RELAY, 2026, &[RELAY], not_started).unwrap();
+    }
+
+    #[test]
+    fn an_unset_clock_relaxes_nothing_but_the_relays() {
+        let chain = chain((2020, 2040), &[(2020, 2040)], (2030, 2031));
+        let result = verify(&chain, RELAY, 2026, &["elsewhere.example"], not_started);
+        assert!(not_valid_yet(result));
     }
 
     #[test]
     fn an_unset_clock_moves_past_each_certificate_in_the_way() {
         // The intermediate starts after the relay's own certificate, so the
         // check moves twice.
-        let chain = chain((2020, 2040), (2031, 2035), (2030, 2033));
-        verify(&chain, RELAY, 2026, not_started).unwrap();
+        let chain = chain((2020, 2040), &[(2031, 2035)], (2030, 2033));
+        verify(&chain, RELAY, 2026, &[RELAY], not_started).unwrap();
+    }
+
+    #[test]
+    fn an_unset_clock_moves_at_most_four_times() {
+        // Each intermediate starts a year after the one below it, so each
+        // certificate in the way takes a step of its own.
+        let four = chain(
+            (2020, 2040),
+            &[(2033, 2040), (2032, 2040), (2031, 2040)],
+            (2030, 2040),
+        );
+        verify(&four, RELAY, 2026, &[RELAY], not_started).unwrap();
+        let five = chain(
+            (2020, 2040),
+            &[(2034, 2040), (2033, 2040), (2032, 2040), (2031, 2040)],
+            (2030, 2040),
+        );
+        assert!(not_valid_yet(verify(
+            &five,
+            RELAY,
+            2026,
+            &[RELAY],
+            not_started
+        )));
     }
 
     #[test]
     fn an_unset_clock_still_refuses_an_expired_certificate() {
-        let chain = chain((2020, 2040), (2020, 2040), (2021, 2022));
-        let result = verify(&chain, RELAY, 2026, not_started);
+        let chain = chain((2020, 2040), &[(2020, 2040)], (2021, 2022));
+        let result = verify(&chain, RELAY, 2026, &[RELAY], not_started);
         assert!(matches!(
             result,
             Err(Error::InvalidCertificate(
@@ -291,8 +401,16 @@ mod tests {
 
     #[test]
     fn an_unset_clock_still_checks_the_name() {
-        let chain = chain((2020, 2040), (2020, 2040), (2030, 2031));
-        let result = verify(&chain, "other.example", 2026, not_started);
+        // Both names are relays, so the check moves; the certificate is for
+        // the other one.
+        let chain = chain((2020, 2040), &[(2020, 2040)], (2030, 2031));
+        let result = verify(
+            &chain,
+            "other.example",
+            2026,
+            &[RELAY, "other.example"],
+            not_started,
+        );
         assert!(matches!(
             result,
             Err(Error::InvalidCertificate(
@@ -303,21 +421,11 @@ mod tests {
 
     #[test]
     fn an_unset_clock_still_checks_the_signatures() {
-        let chain = chain((2020, 2040), (2020, 2040), (2030, 2031));
+        let chain = chain((2020, 2040), &[(2020, 2040)], (2030, 2031));
         // Trusting another root of the same name: the chain leads to it, and
         // its key did not sign the intermediate.
-        let stranger = self::chain((2020, 2040), (2020, 2040), (2020, 2040));
-        let inner = CaTlsConfig::custom_roots(stranger.roots)
-            .server_cert_verifier(iroh::tls::default_provider())
-            .unwrap();
-        let verifier = UnsetClockVerifier::new(inner, not_started);
-        let result = verifier.verify_server_cert(
-            &chain.relay,
-            std::slice::from_ref(&chain.intermediate),
-            &ServerName::try_from(RELAY).unwrap(),
-            &[],
-            mid(2026),
-        );
+        let stranger = self::chain((2020, 2040), &[(2020, 2040)], (2020, 2040));
+        let result = verify_with_root(&chain, stranger.root, RELAY, 2026, &[RELAY], not_started);
         assert!(matches!(
             result,
             Err(Error::InvalidCertificate(CertificateError::BadSignature))
