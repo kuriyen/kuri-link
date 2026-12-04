@@ -400,6 +400,22 @@ mod tests {
     }
 
     #[test]
+    fn an_unset_clock_refuses_a_chain_that_was_never_valid_all_at_once() {
+        // The intermediate expired before the relay's certificate was issued.
+        // Moving the check to the relay's start finds the intermediate
+        // expired: the check moves to one moment for the whole chain, never
+        // to each certificate's own.
+        let chain = chain((2020, 2040), &[(2020, 2025)], (2030, 2031));
+        let result = verify(&chain, RELAY, 2026, &[RELAY], not_started);
+        assert!(matches!(
+            result,
+            Err(Error::InvalidCertificate(
+                CertificateError::ExpiredContext { .. }
+            ))
+        ));
+    }
+
+    #[test]
     fn an_unset_clock_still_checks_the_name() {
         // Both names are relays, so the check moves; the certificate is for
         // the other one.

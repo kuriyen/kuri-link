@@ -216,6 +216,11 @@ mod tests {
         }
 
         fn source(&self, to: IpAddr) -> Option<IpAddr> {
+            // Asked about one of its own addresses, a netstack sends from
+            // that address itself.
+            if self.is_own(to) {
+                return Some(to);
+            }
             self.networks.iter().find_map(|(net, len, from)| {
                 let width = if net.is_ipv4() { 32 } else { 128 };
                 let same = net.is_ipv4() == to.is_ipv4()
