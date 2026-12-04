@@ -39,6 +39,12 @@ published, so an app with a Flutter front end depends on a tag.
   handshakes are checked against it; a session resumed from before is not
   checked again. Other platforms are unchanged.
 
+### Examples
+
+- `kuri-link-echo-server` builds and runs on Fuchsia, which has no signals:
+  there it serves until component manager stops it, and tokio's signal
+  support, which fails to start there, is left out.
+
 ## 0.4.0 — 2026-12-01
 
 ### `kuri-link`

@@ -20,8 +20,14 @@ kuri-link-ffi = { path = "../../crates/kuri-link-ffi" }
 # The server draws its ticket as a QR code on the terminal.
 qrcode = { version = "0.14", default-features = false }
 # The server's runtime (`#[tokio::main]`), stated here rather than left to
-# what kuri-link enables; and SIGTERM, so a gateway hears it go at once.
-tokio = { workspace = true, features = ["rt-multi-thread", "signal"] }
+# what kuri-link enables.
+tokio = { workspace = true, features = ["rt-multi-thread"] }
+
+# SIGTERM, so a gateway hears the server go at once. Fuchsia has no signals,
+# and tokio's signal driver would open a Unix socket pair there as the runtime
+# starts, which fails.
+[target.'cfg(not(target_os = "fuchsia"))'.dependencies]
+tokio = { workspace = true, features = ["signal"] }
 
 [dev-dependencies]
 # A relay in the test process, over plain HTTP on loopback.
