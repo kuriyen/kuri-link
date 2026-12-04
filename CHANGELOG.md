@@ -38,6 +38,22 @@ published, so an app with a Flutter front end depends on a tag.
   services iroh reaches over TLS still wait for the clock. Once it starts, new
   handshakes are checked against it; a session resumed from before is not
   checked again. Other platforms are unchanged.
+- **On Fuchsia, a node publishes only the addresses it can be dialed at.**
+  Fuchsia's netstack sends a UDP reply from the source address its routes
+  choose, not from the address the request came to, so a QUIC handshake begun
+  on any other address of the same family never completes. A device has such
+  addresses when two interfaces share a network, as Ethernet and WiFi on one
+  router do, and when an interface has a temporary IPv6 address beside its
+  stable one. A node bound to every interface now leaves them out of
+  `Node::addr`, and so of tickets, of the address updates a back end sends its
+  clients, of the public address `Node::reach` finds, and of what mDNS
+  announces: an address of the device's own is kept only if the netstack would
+  send from it to that address's own network. Relay addresses, addresses that
+  are not the device's own, such as a public address the router forwards, and
+  the address of a node bound to one are unchanged, as are other platforms.
+  iroh still offers all of a node's addresses to the peers it is connected to,
+  as candidates for NAT traversal; a peer that tries one of the others finds
+  no path there.
 
 ### Examples
 

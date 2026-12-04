@@ -461,6 +461,13 @@ impl NodeBuilder {
             }
             builder = builder.ca_tls_config(crate::relay_tls::ca_tls_config(&relays));
         }
+        // Fuchsia sends replies from the address its routes choose, so only
+        // that one can be dialed; see reply_addr.
+        #[cfg(target_os = "fuchsia")]
+        {
+            let bound = crate::reply_addr::Wildcard::bound(self.bind);
+            builder = builder.addr_filter(crate::reply_addr::addr_filter(bound));
+        }
         builder = match self.relays {
             // No relay of its own, but those in the gateway's address can
             // still carry the connection to it: a back end finds a gateway
@@ -662,9 +669,14 @@ impl Node {
         NodeKey::from_iroh(self.endpoint.secret_key().clone())
     }
 
-    /// Everything iroh currently knows about how to reach this node.
+    /// Everything iroh currently knows about how to reach this node. On
+    /// Fuchsia, without the device's own addresses that replies would not
+    /// leave from; see `reply_addr`.
     pub fn addr(&self) -> PeerAddr {
-        PeerAddr::from_iroh(&self.endpoint.addr())
+        let addr = self.endpoint.addr();
+        #[cfg(target_os = "fuchsia")]
+        let addr = crate::reply_addr::dialable(addr, &self.endpoint.bound_sockets());
+        PeerAddr::from_iroh(&addr)
     }
 
     /// This node's key plus the sockets it is bound to: enough for a peer on
@@ -702,7 +714,16 @@ impl Node {
         if let Some(external) = mapped.as_ref().ok().filter(|a| is_public(a)) {
             return Reach::Public(*external);
         }
+        #[cfg(not(target_os = "fuchsia"))]
         let own_public = |addr: &iroh::EndpointAddr| addr.ip_addrs().copied().find(is_public);
+        // On Fuchsia, only an address replies leave from; see reply_addr.
+        #[cfg(target_os = "fuchsia")]
+        let own_public = |addr: &iroh::EndpointAddr| {
+            crate::reply_addr::dialable(addr.clone(), &self.endpoint.bound_sockets())
+                .ip_addrs()
+                .copied()
+                .find(is_public)
+        };
         let mut watch = self.endpoint.watch_addr();
         if self.iroh_maps {
             // iroh's mapping, if the router grants one, shows up among the
@@ -1490,10 +1511,16 @@ pub(crate) enum Target {
 
 /// Where a node can be reached, kept current until the node closes: what
 /// iroh knows, plus the relays the node was told to use, which iroh lists only
-/// once it has connected to them. Held by the node's address updates instead
-/// of the endpoint itself, which would keep the node's sockets open.
+/// once it has connected to them. On Fuchsia, as in [`Node::addr`], without
+/// the device's own addresses that replies would not leave from; see
+/// `reply_addr`. Held by the node's address updates instead of the endpoint
+/// itself, which would keep the node's sockets open.
 fn own_addr(endpoint: &Endpoint, relays: Arc<[RelayUrl]>) -> watch::Receiver<PeerAddr> {
+    #[cfg(target_os = "fuchsia")]
+    let sockets = endpoint.bound_sockets();
     let own = move |addr: &iroh::EndpointAddr| {
+        #[cfg(target_os = "fuchsia")]
+        let addr = &crate::reply_addr::dialable(addr.clone(), &sockets);
         let mut own = PeerAddr::from_iroh(addr);
         own.relays.extend(relays.iter().cloned());
         own

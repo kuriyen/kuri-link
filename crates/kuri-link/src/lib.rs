@@ -51,6 +51,8 @@ mod portmap;
 mod portmap;
 #[cfg(any(test, target_os = "fuchsia"))]
 mod relay_tls;
+#[cfg(any(test, target_os = "fuchsia"))]
+mod reply_addr;
 mod rt;
 mod service;
 mod uplink;
