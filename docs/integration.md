@@ -30,6 +30,7 @@ in [`design.md`](design.md).
 | Android, arm64-v8a and x86_64 | Works. `examples/app` builds for both ABIs, and has been tested on a phone (WiFi, mobile data, through a relay, switching between networks; from outside the home with no relay, after the back end restarted and after it moved to another port) and on the emulator. |
 | macOS, Apple silicon | Works. The Rust tests and the Dart package's tests pass, and `examples/app` builds, for both architectures in release, and runs; its integration test passes with the back end in process and in another process over loopback. |
 | iOS | Runs on the simulator. `examples/app` builds for devices and the simulator, and its integration test passes on the simulator with the back end in process and in another process over loopback; no device has run it yet. Needs libc pinned for now (step 2). |
+| Fuchsia, arm64 | Runs as a back end, not as a front end: no Flutter, no Dart. The echo server, built for `aarch64-unknown-fuchsia` with the Fuchsia SDK, has served a Linux front end on a Khadas VIM3 over Ethernet and WiFi, and reached a relay before the board had set its clock. Some dependencies need patches (step 4). |
 | Windows | Not yet. Nothing here builds or bundles the native library for it, and nothing has been tested on it. |
 | Web (`wasm32-unknown-unknown`) | Works in Chrome through a relay only, since a page cannot open raw UDP. The library and `kuri-link-ffi` build there without port mapping, mDNS or network watching. `examples/web`, a Flutter web app, pairs with a browser ticket, calls and streams through a relay that carries only paired keys, under a strict Content-Security-Policy; tested in headless Chrome against a local relay, by hand: CI only checks that the Rust side builds and lints for the web, and analyzes the Dart side. Where a page keeps its key is the app's to choose (step 2). |
 
@@ -351,6 +352,36 @@ takes the key, port, paired set and relays as arguments, waits for the router
 before it issues the ticket and says whether devices outside can reach it,
 puts its relays in the ticket, and draws the ticket as a QR code on a
 terminal.
+
+### On Fuchsia
+
+A back end runs natively on Fuchsia as an ELF component, built for
+`aarch64-unknown-fuchsia` with the Fuchsia SDK. It has been tried on one
+board, a Khadas VIM3; see the platform table.
+
+- **Patched dependencies.** Kuri Link's own code needs no change, but as
+  published some crates under iroh do not build or work there: netwatch has
+  no Fuchsia backend to list the interfaces and follow their changes, netdev
+  does not build, and mio, libc and noq-udp need small fixes. A Fuchsia build
+  patches them until they support it.
+- **Capabilities.** The component uses `fuchsia.posix.socket.Provider` for
+  its sockets, `fuchsia.net.name.Lookup` to resolve relays' names, a `data`
+  storage to keep its key and paired set, and `fuchsia.net.interfaces.State`
+  to hear when the network changes. Without the last it still serves, but
+  notices no change of address until it restarts.
+- **Stopping.** There are no signals: component manager stops the component
+  by ending its process, so a server serves until then.
+- **The clock.** Until Fuchsia sets its clock from the network, which on a
+  board with no battery for its real-time clock can take a day after boot,
+  a node checks its relays' certificates without their dates (see the
+  changelog); anything else it reaches over TLS waits for the clock.
+- **Addresses.** Fuchsia's netstack sends a UDP reply from the address its
+  routes choose, not from the one the request came to
+  ([fxbug.dev/42094933](https://fxbug.dev/42094933)), so a device can be
+  dialed at only some of its addresses: with Ethernet and WiFi on one
+  network, only at the preferred interface's, and only at its temporary IPv6
+  address where it has one. A node bound to every interface publishes only
+  those. One bound with `bind_addr` to an address of its own sends from it.
 
 ### From outside the home
 
