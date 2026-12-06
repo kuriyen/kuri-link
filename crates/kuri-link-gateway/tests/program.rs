@@ -318,7 +318,7 @@ async fn a_phone_paired_with_app_may_use_only_what_it_names() {
         "{status}"
     );
     assert!(
-        status.contains(&format!("{} may use all", wide.id())),
+        status.contains(&format!("{} may use all apps", wide.id())),
         "{status}"
     );
 

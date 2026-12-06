@@ -53,6 +53,10 @@ impl Default for PeerSet {
 struct Inner {
     peers: BTreeMap<PeerId, Scope>,
     file: Option<PathBuf>,
+    /// The last write failed, so the file may admit more than memory does.
+    /// The next call that changes nothing writes it again all the same, so a
+    /// retry of an unpairing or a narrowing does finish it.
+    stale: bool,
 }
 
 /// Which applications, and which of their methods, a peer may use.
@@ -122,10 +126,11 @@ impl Scope {
 }
 
 impl fmt::Display for Scope {
-    /// `all`, or the rules separated by spaces.
+    /// `all apps`, which no list of rules can read as, or the rules
+    /// separated by spaces.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match &self.rules {
-            None => f.write_str("all"),
+            None => f.write_str("all apps"),
             Some(rules) => {
                 let mut first = true;
                 for rule in rules {
@@ -181,6 +186,7 @@ impl PeerSet {
             inner: Arc::new(RwLock::new(Inner {
                 peers,
                 file: Some(path),
+                stale: false,
             })),
             ..PeerSet::default()
         })
@@ -234,6 +240,7 @@ impl PeerSet {
     pub fn insert(&self, peer: PeerId) -> io::Result<bool> {
         let mut inner = self.write();
         if inner.peers.contains_key(&peer) {
+            inner.retry()?;
             return Ok(false);
         }
         inner.peers.insert(peer, Scope::all());
@@ -257,6 +264,7 @@ impl PeerSet {
         let mut inner = self.write();
         let old = inner.peers.insert(peer, scope.clone());
         if old.as_ref() == Some(&scope) {
+            inner.retry()?;
             return Ok(false);
         }
         if let Err(e) = inner.persist() {
@@ -283,10 +291,12 @@ impl PeerSet {
     ///
     /// If the file cannot be written, the error is returned but the removal
     /// stands: unpairing never fails open. The file may still list `peer`, so
-    /// it could be admitted again after a restart; retry the removal.
+    /// it could be admitted again after a restart; retry the removal, which
+    /// writes the file again even though `peer` is already gone.
     pub fn remove(&self, peer: &PeerId) -> io::Result<bool> {
         let mut inner = self.write();
         if inner.peers.remove(peer).is_none() {
+            inner.retry()?;
             return Ok(false);
         }
         self.changed();
@@ -369,7 +379,21 @@ pub(crate) fn out_of_scope(req: &AuthRequest<'_>) -> Denied {
 }
 
 impl Inner {
-    fn persist(&self) -> io::Result<()> {
+    /// Writes the file again if the last write failed.
+    fn retry(&mut self) -> io::Result<()> {
+        if self.stale {
+            self.persist()?;
+        }
+        Ok(())
+    }
+
+    fn persist(&mut self) -> io::Result<()> {
+        let result = self.write_file();
+        self.stale = result.is_err();
+        result
+    }
+
+    fn write_file(&self) -> io::Result<()> {
         let Some(path) = &self.file else {
             return Ok(());
         };
@@ -388,7 +412,8 @@ impl Inner {
 
 fn parse(text: &str) -> io::Result<BTreeMap<PeerId, Scope>> {
     let invalid = |why: String| io::Error::new(io::ErrorKind::InvalidData, why);
-    text.lines()
+    let entries = text
+        .lines()
         .map(str::trim)
         .filter(|line| !line.is_empty() && !line.starts_with('#'))
         .map(|line| {
@@ -403,7 +428,15 @@ fn parse(text: &str) -> io::Result<BTreeMap<PeerId, Scope>> {
             };
             Ok((peer, scope))
         })
-        .collect()
+        .collect::<io::Result<Vec<_>>>()?;
+    let mut peers = BTreeMap::new();
+    for (peer, scope) in entries {
+        // Two lines for one key would leave its scope to their order.
+        if peers.insert(peer, scope).is_some() {
+            return Err(invalid(format!("peer {peer} is listed twice")));
+        }
+    }
+    Ok(peers)
 }
 
 /// Writes `bytes` beside `path`, then renames over it, so a reader sees the
@@ -457,7 +490,8 @@ mod tests {
         assert!(!scope.allows("pub-build", "chat"));
         assert!(Scope::all().allows("x", "y"));
         assert_eq!(scope.to_string(), "chat pub/get pub/list");
-        assert_eq!(Scope::all().to_string(), "all");
+        assert_eq!(Scope::all().to_string(), "all apps");
+        assert_eq!(Scope::only(["all"]).unwrap().to_string(), "all");
     }
 
     #[test]
@@ -488,6 +522,45 @@ mod tests {
         let again = PeerSet::open(&path).unwrap();
         assert_eq!(again.scope(&a), Some(Scope::all()));
         assert_eq!(again.scope(&b), Some(narrow));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_key_listed_twice_is_refused() {
+        let dir = std::env::temp_dir().join(format!("kuri-link-twice-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("peers");
+        let a = NodeKey::generate().public();
+        std::fs::write(&path, format!("{a} echo/read\n{a}\n")).unwrap();
+        assert!(PeerSet::open(&path).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A narrowing whose write failed is written by its retry, which changes
+    /// nothing in memory.
+    #[cfg(unix)]
+    #[test]
+    fn retrying_a_failed_narrowing_writes_the_file() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("kuri-link-retry-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("peers");
+        let set = PeerSet::open(&path).unwrap();
+        let a = NodeKey::generate().public();
+        set.insert(a).unwrap();
+        let narrow = Scope::only(["echo/read"]).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+        let failed = set.insert_scoped(a, narrow.clone());
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        if failed.is_ok() {
+            // Root ignores the directory's mode; nothing to test here.
+            std::fs::remove_dir_all(&dir).unwrap();
+            return;
+        }
+        assert_eq!(set.scope(&a), Some(narrow.clone()), "a narrowing stands");
+        assert_eq!(PeerSet::open(&path).unwrap().scope(&a), Some(Scope::all()));
+        assert!(!set.insert_scoped(a, narrow.clone()).unwrap());
+        assert_eq!(PeerSet::open(&path).unwrap().scope(&a), Some(narrow));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

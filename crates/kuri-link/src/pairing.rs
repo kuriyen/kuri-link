@@ -452,20 +452,25 @@ fn scope_value(scope: &Scope) -> Value {
     }
 }
 
-/// The scope in the door's claims: `None` if the caller presented no ticket.
-/// The door writes these from a checked scope, so anything malformed is a
-/// bug, and it fails the pairing rather than pairing more than meant.
+/// The scope in the door's claims: `None` for null claims, which the door
+/// gives a device already paired that presented no ticket. A ticket's
+/// claims are a map with exactly one `scope`. The door writes them from a
+/// checked scope, so anything else is a bug, and it fails the pairing rather
+/// than pairing more than meant.
 fn claimed_scope(claims: &Value) -> Result<Option<Scope>, AppError> {
-    let Value::Map(entries) = claims else {
-        return Ok(None);
+    let malformed = || AppError::Failed("the ticket's scope is malformed".into());
+    let entries = match claims {
+        Value::Null => return Ok(None),
+        Value::Map(entries) => entries,
+        _ => return Err(malformed()),
     };
-    let Some(value) = entries.iter().find_map(|(k, v)| match k {
+    let mut scopes = entries.iter().filter_map(|(k, v)| match k {
         Value::Text(k) if k == "scope" => Some(v),
         _ => None,
-    }) else {
-        return Ok(None);
+    });
+    let (Some(value), None) = (scopes.next(), scopes.next()) else {
+        return Err(malformed());
     };
-    let malformed = || AppError::Failed("the ticket's scope is malformed".into());
     match value {
         Value::Null => Ok(Some(Scope::all())),
         Value::Array(rules) => {
@@ -562,17 +567,22 @@ impl Service for PairService {
                 PAIR_KEY_METHOD => PairService::proven_key(&caller, &args)?,
                 _ => return Err(AppError::NoSuchMethod(method)),
             };
-            let scope = claimed_scope(&caller.claims)?;
+            let Some(scope) = claimed_scope(&caller.claims)? else {
+                // Already paired, presenting no ticket: nothing to store, and
+                // nothing is ever added this way, so a device unpaired a
+                // moment ago is not brought back.
+                return if method == PAIR_METHOD && self.peers.contains(&peer) {
+                    Ok(Value::Null)
+                } else {
+                    Err(AppError::Failed("no ticket was presented".into()))
+                };
+            };
             // The set may write a file and sync it; keep that off the runtime.
             let peers = self.peers.clone();
-            let stored = crate::rt::spawn_blocking(move || match scope {
-                Some(scope) => peers.insert_scoped(peer, scope),
-                // Already paired, presenting no ticket: nothing changes.
-                None => peers.insert(peer),
-            })
-            .await
-            .map_err(|e| e.to_string())
-            .and_then(|inserted| inserted.map_err(|e| e.to_string()));
+            let stored = crate::rt::spawn_blocking(move || peers.insert_scoped(peer, scope))
+                .await
+                .map_err(|e| e.to_string())
+                .and_then(|inserted| inserted.map_err(|e| e.to_string()));
             match stored {
                 Ok(_) => Ok(Value::Null),
                 Err(e) => Err(AppError::Failed(format!("storing the pairing: {e}"))),
@@ -684,6 +694,28 @@ impl Node {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn claims_without_exactly_one_valid_scope_pair_nothing() {
+        let text = |s: &str| Value::Text(s.into());
+        assert!(matches!(claimed_scope(&Value::Null), Ok(None)));
+        let one = Value::Map(vec![(text("scope"), Value::Array(vec![text("pub/get")]))]);
+        assert_eq!(
+            claimed_scope(&one).unwrap(),
+            Some(Scope::only(["pub/get"]).unwrap())
+        );
+        let none = Value::Map(vec![(text("issuer"), Value::Bytes(vec![0; 32]))]);
+        let twice = Value::Map(vec![
+            (text("scope"), Value::Null),
+            (text("scope"), Value::Array(vec![text("pub/get")])),
+        ]);
+        let bad = Value::Map(vec![(text("scope"), Value::Array(vec![text("a/b/c")]))]);
+        let empty = Value::Map(vec![(text("scope"), Value::Array(vec![]))]);
+        for claims in [none, twice, bad, empty, text("x")] {
+            assert!(claimed_scope(&claims).is_err(), "{claims:?}");
+        }
+    }
+
     use super::*;
     use crate::addr::{NodeKey, PeerId};
 
