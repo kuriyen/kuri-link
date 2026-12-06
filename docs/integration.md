@@ -44,8 +44,8 @@ copies of `kuri-link`.)
 
 ```toml
 [dependencies]
-kuri-link = { git = "https://github.com/kuriyen/kuri-link", tag = "v0.4.1" }
-kuri-link-ffi = { git = "https://github.com/kuriyen/kuri-link", tag = "v0.4.1" }
+kuri-link = { git = "https://github.com/kuriyen/kuri-link", tag = "v0.5.0" }
+kuri-link-ffi = { git = "https://github.com/kuriyen/kuri-link", tag = "v0.5.0" }
 ```
 
 ```yaml
@@ -54,7 +54,7 @@ dependencies:
     git:
       url: https://github.com/kuriyen/kuri-link
       path: dart
-      ref: v0.4.1
+      ref: v0.5.0
 ```
 
 The Dart package's generated code and the Rust side each carry a hash of the

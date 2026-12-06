@@ -21,7 +21,7 @@ published, so an app with a Flutter front end depends on a tag.
   `KURI-LINK:` followed by base32. Peer files and tickets written by 0.1.0 still
   read in later releases.
 
-## Unreleased
+## 0.5.0 — 2026-12-06
 
 - **A paired device can be limited to some apps or methods.** A `Scope` is
   everything, or a list of rules, each `app` or `app/method`. `PeerSet`
