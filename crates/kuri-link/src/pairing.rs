@@ -29,6 +29,7 @@ use crate::gateway::GATEWAY_APP;
 use crate::hooks::{AuthRequest, Authorizer, Caller, Denied, Origin};
 use crate::node::{CallError, Error, Node, Relays};
 use crate::peers::PeerSet;
+use crate::peers::{not_paired, out_of_scope, Scope};
 use crate::service::{AppError, Service};
 use crate::BoxFuture;
 
@@ -227,12 +228,14 @@ pub struct Pairing {
 
 /// A ticket not yet redeemed, as the back end keeps it. Of a temporary key
 /// only the public half is kept; the secret half is only in the ticket.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct Outstanding {
     expires: Instant,
     /// Who issued the ticket: the key in its address.
     issuer: PeerId,
     temporary: Option<PeerId>,
+    /// What the device that redeems it may use.
+    scope: Scope,
 }
 
 impl Outstanding {
@@ -264,7 +267,14 @@ impl Pairing {
     /// Issues a ticket for the back end at `addr`, usually [`Node::addr`],
     /// good for one device within `ttl`. `ttl` is capped at a day.
     pub fn issue(&self, addr: PeerAddr, ttl: Duration) -> Ticket {
-        self.outstanding(addr, ttl.min(MAX_TTL), None)
+        self.issue_scoped(addr, ttl, Scope::all())
+    }
+
+    /// As [`Pairing::issue`], for a device that may use only what `scope`
+    /// names. The scope lives with the ticket on this side; the ticket itself
+    /// does not carry it.
+    pub fn issue_scoped(&self, addr: PeerAddr, ttl: Duration, scope: Scope) -> Ticket {
+        self.outstanding(addr, ttl.min(MAX_TTL), None, scope)
     }
 
     /// Issues a ticket that carries a temporary key, for a device that can
@@ -277,13 +287,25 @@ impl Pairing {
     /// device ignores the key and redeems the ticket the ordinary way, with
     /// its own key; that too spends the temporary one.
     pub fn issue_with_key(&self, addr: PeerAddr, ttl: Duration) -> Ticket {
+        self.issue_with_key_scoped(addr, ttl, Scope::all())
+    }
+
+    /// As [`Pairing::issue_with_key`], for a device that may use only what
+    /// `scope` names.
+    pub fn issue_with_key_scoped(&self, addr: PeerAddr, ttl: Duration, scope: Scope) -> Ticket {
         let key = NodeKey::generate();
-        let mut ticket = self.outstanding(addr, ttl.min(MAX_KEYED_TTL), Some(key.public()));
+        let mut ticket = self.outstanding(addr, ttl.min(MAX_KEYED_TTL), Some(key.public()), scope);
         ticket.key = Some(key);
         ticket
     }
 
-    fn outstanding(&self, addr: PeerAddr, ttl: Duration, temporary: Option<PeerId>) -> Ticket {
+    fn outstanding(
+        &self,
+        addr: PeerAddr,
+        ttl: Duration,
+        temporary: Option<PeerId>,
+        scope: Scope,
+    ) -> Ticket {
         let token = PairToken::generate();
         let now = Instant::now();
         let mut tokens = self.tokens();
@@ -294,6 +316,7 @@ impl Pairing {
                 expires: now + ttl,
                 issuer: addr.id,
                 temporary,
+                scope,
             },
         );
         Ticket {
@@ -369,23 +392,28 @@ impl Authorizer for Pairing {
             ticket
                 .filter(|ticket| ticket.temporary == Some(req.peer))
                 .map(|ticket| pair_key_claims(&ticket, req.credential.unwrap_or_default()))
-        } else {
+                .ok_or_else(|| not_paired(&req.peer))
+        } else if door {
             // A temporary key never pairs itself: it would outlive its ticket.
-            let redeemed = ticket.is_some_and(|ticket| ticket.temporary != Some(req.peer));
-            (redeemed || self.peers.contains(&req.peer)).then_some(Value::Null)
+            // A redeemed ticket hands its scope to the method; a device
+            // already paired may call the door without one, and keeps its own.
+            match ticket.filter(|ticket| ticket.temporary != Some(req.peer)) {
+                Some(ticket) => Ok(scope_claims(&ticket.scope)),
+                None if self.peers.contains(&req.peer) => Ok(Value::Null),
+                None => Err(not_paired(&req.peer)),
+            }
+        } else {
+            match self.peers.scope(&req.peer) {
+                None => Err(not_paired(&req.peer)),
+                Some(scope) if scope.allows(req.app, req.method) => Ok(Value::Null),
+                Some(_) => Err(out_of_scope(&req)),
+            }
         };
         Box::pin(async move {
-            if let Some(claims) = claims {
-                Ok(Caller {
-                    origin: Origin::Peer(req.peer),
-                    claims,
-                })
-            } else {
-                Err(Denied(format!(
-                    "{} is not paired with this node",
-                    req.peer.fmt_short()
-                )))
-            }
+            claims.map(|claims| Caller {
+                origin: Origin::Peer(req.peer),
+                claims,
+            })
         })
     }
 }
@@ -409,9 +437,53 @@ pub(crate) fn pair_key_message(
     message
 }
 
+/// What the door tells `pair` about the ticket its caller presented: the
+/// scope the device is to have.
+fn scope_claims(scope: &Scope) -> Value {
+    Value::Map(vec![(Value::Text("scope".into()), scope_value(scope))])
+}
+
+/// A scope as the door hands it on: null for everything, else its rules.
+fn scope_value(scope: &Scope) -> Value {
+    if scope.is_all() {
+        Value::Null
+    } else {
+        Value::Array(scope.rules().map(|r| Value::Text(r.into())).collect())
+    }
+}
+
+/// The scope in the door's claims: `None` if the caller presented no ticket.
+/// The door writes these from a checked scope, so anything malformed is a
+/// bug, and it fails the pairing rather than pairing more than meant.
+fn claimed_scope(claims: &Value) -> Result<Option<Scope>, AppError> {
+    let Value::Map(entries) = claims else {
+        return Ok(None);
+    };
+    let Some(value) = entries.iter().find_map(|(k, v)| match k {
+        Value::Text(k) if k == "scope" => Some(v),
+        _ => None,
+    }) else {
+        return Ok(None);
+    };
+    let malformed = || AppError::Failed("the ticket's scope is malformed".into());
+    match value {
+        Value::Null => Ok(Some(Scope::all())),
+        Value::Array(rules) => {
+            let rules = rules
+                .iter()
+                .map(|rule| rule.as_text().map(str::to_owned))
+                .collect::<Option<Vec<String>>>()
+                .ok_or_else(malformed)?;
+            Scope::only(rules).map(Some).map_err(|_| malformed())
+        }
+        _ => Err(malformed()),
+    }
+}
+
 /// What the door tells `pair-key` about the ticket its caller presented.
 fn pair_key_claims(ticket: &Outstanding, token: &[u8]) -> Value {
     Value::Map(vec![
+        (Value::Text("scope".into()), scope_value(&ticket.scope)),
         (
             Value::Text("issuer".into()),
             Value::Bytes(ticket.issuer.as_bytes().to_vec()),
@@ -490,12 +562,17 @@ impl Service for PairService {
                 PAIR_KEY_METHOD => PairService::proven_key(&caller, &args)?,
                 _ => return Err(AppError::NoSuchMethod(method)),
             };
+            let scope = claimed_scope(&caller.claims)?;
             // The set may write a file and sync it; keep that off the runtime.
             let peers = self.peers.clone();
-            let stored = crate::rt::spawn_blocking(move || peers.insert(peer))
-                .await
-                .map_err(|e| e.to_string())
-                .and_then(|inserted| inserted.map_err(|e| e.to_string()));
+            let stored = crate::rt::spawn_blocking(move || match scope {
+                Some(scope) => peers.insert_scoped(peer, scope),
+                // Already paired, presenting no ticket: nothing changes.
+                None => peers.insert(peer),
+            })
+            .await
+            .map_err(|e| e.to_string())
+            .and_then(|inserted| inserted.map_err(|e| e.to_string()));
             match stored {
                 Ok(_) => Ok(Value::Null),
                 Err(e) => Err(AppError::Failed(format!("storing the pairing: {e}"))),

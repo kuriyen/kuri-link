@@ -4,7 +4,8 @@
 //! ```text
 //! kuri-link-gateway [--dir DIR] [--port PORT] [--bind ADDR] [--relay URL]...
 //!                   [--port-mapping] [--local-discovery] [--relay-access ADDR]
-//! kuri-link-gateway [--dir DIR] pair phone|browser|back-end
+//! kuri-link-gateway [--dir DIR] pair phone|browser [--app APP[/METHOD]]...
+//! kuri-link-gateway [--dir DIR] pair back-end
 //! kuri-link-gateway [--dir DIR] status
 //! kuri-link-gateway [--dir DIR] unpair KEY
 //! ```
@@ -63,8 +64,15 @@
 //! and in a link only after the `#`. The page is then listed among the
 //! phones.
 //!
+//! `--app` limits what the phone or browser that redeems the ticket may use,
+//! once paired, to the apps and methods named: `--app pub` allows every
+//! method of `pub`, `--app pub/get` that one method. Repeat it to name more.
+//! Without it the device may use every app behind the gateway. Which methods
+//! of an app only read is the app's to say; the gateway knows only names.
+//!
 //! `status` lists the apps that back ends registered and whether each is
-//! served now, then the paired phones and back ends. `unpair KEY` removes a
+//! served now, then the paired phones, each with what it may use, and back
+//! ends. `unpair KEY` removes a
 //! phone or a back end by the key `status` shows: a phone is refused from its
 //! next request, and a back end's registration ends at once and its apps are
 //! released.
@@ -82,7 +90,9 @@ use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::rt::{TokioIo, TokioTimer};
-use kuri_link::{Gateway, Node, Pairing, PeerAddr, PeerId, PeerSet, Reach, RelayUrl, Relays};
+use kuri_link::{
+    Gateway, Node, Pairing, PeerAddr, PeerId, PeerSet, Reach, RelayUrl, Relays, Scope,
+};
 use qrcode::render::unicode::Dense1x2;
 use qrcode::QrCode;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -110,7 +120,8 @@ const KEY_HEADERS: [&str; 2] = ["x-iroh-nodeid", "x-iroh-endpoint-id"];
 const USAGE: &str = "usage: kuri-link-gateway [--dir DIR] [--port PORT] [--bind ADDR] \
                      [--relay URL]... [--port-mapping] [--local-discovery] \
                      [--relay-access ADDR]\n       \
-                     kuri-link-gateway [--dir DIR] pair phone|browser|back-end | status | unpair KEY";
+                     kuri-link-gateway [--dir DIR] pair phone|browser [--app APP[/METHOD]]... \
+                     | pair back-end | status | unpair KEY";
 
 #[tokio::main]
 async fn main() {
@@ -135,11 +146,13 @@ async fn run() -> Result<(), String> {
     let mut dir = None;
     let mut options = Options::default();
     let mut command = Vec::new();
+    let mut scope = Vec::new();
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         let mut value = || args.next().ok_or(format!("{arg} needs a value"));
         match arg.as_str() {
             "--dir" => dir = Some(PathBuf::from(value()?)),
+            "--app" => scope.push(value()?),
             "--port" => options.port = Some(value()?.parse().map_err(|e| format!("--port: {e}"))?),
             "--bind" => options.bind = Some(value()?.parse().map_err(|e| format!("--bind: {e}"))?),
             "--relay" => options
@@ -172,10 +185,25 @@ async fn run() -> Result<(), String> {
         None => default_dir()?,
     };
     let words: Vec<&str> = command.iter().map(String::as_str).collect();
+    if !scope.is_empty() && words.first() != Some(&"pair") {
+        return Err("--app goes with pair phone or pair browser".into());
+    }
     match words.as_slice() {
         [] => serve(&dir, options).await,
         ["pair", "phone" | "browser" | "back-end"] => {
-            let ticket = ask(&dir, &command.join(" ")).await?;
+            if !scope.is_empty() {
+                if words[1] == "back-end" {
+                    return Err("--app is for a phone or a browser; a back end serves apps".into());
+                }
+                // Checked here as well, so a typo is reported before a ticket is issued.
+                Scope::only(scope.iter().cloned()).map_err(|e| format!("--app: {e}"))?;
+            }
+            let mut line = command.join(" ");
+            for rule in &scope {
+                line.push_str(" --app ");
+                line.push_str(rule);
+            }
+            let ticket = ask(&dir, &line).await?;
             let ticket = ticket.trim();
             // One line, so a script or a test can read it.
             println!("{ticket}");
@@ -429,13 +457,15 @@ impl Home {
     fn command(&self, line: &str) -> Result<String, String> {
         let words: Vec<&str> = line.split_whitespace().collect();
         match words.as_slice() {
-            ["pair", "phone"] => {
-                tracing::info!("issued a ticket for a phone");
-                Ok(format!("{}\n", self.phones.issue(self.addr(), TICKET_TTL)))
-            }
-            ["pair", "browser"] => {
-                tracing::info!("issued a ticket for a browser");
-                let ticket = self.phones.issue_with_key(self.addr(), TICKET_TTL);
+            ["pair", device @ ("phone" | "browser"), rest @ ..] => {
+                let scope = scope_of(rest)?;
+                tracing::info!(%scope, "issued a ticket for a {device}");
+                let ticket = if *device == "phone" {
+                    self.phones.issue_scoped(self.addr(), TICKET_TTL, scope)
+                } else {
+                    self.phones
+                        .issue_with_key_scoped(self.addr(), TICKET_TTL, scope)
+                };
                 Ok(format!("{ticket}\n"))
             }
             ["pair", "back-end"] => {
@@ -490,17 +520,34 @@ impl Home {
             let state = if app.online { "served" } else { "offline" };
             out.push_str(&format!("  {} {state} by {}\n", app.name, app.owner));
         }
-        for (what, set) in [
-            ("phones", self.phones.peers()),
-            ("back ends", self.gateway.pairing().peers()),
-        ] {
-            out.push_str(&format!("{what} ({}):\n", set.len()));
-            for peer in set.peers() {
-                out.push_str(&format!("  {peer}\n"));
-            }
+        let phones = self.phones.peers().entries();
+        out.push_str(&format!("phones ({}):\n", phones.len()));
+        for (peer, scope) in phones {
+            out.push_str(&format!("  {peer} may use {scope}\n"));
+        }
+        let back_ends = self.gateway.pairing().peers().peers();
+        out.push_str(&format!("back ends ({}):\n", back_ends.len()));
+        for peer in back_ends {
+            out.push_str(&format!("  {peer}\n"));
         }
         out
     }
+}
+
+/// The scope a `pair` command's `--app` words name: everything if none.
+fn scope_of(words: &[&str]) -> Result<Scope, String> {
+    let mut rules = Vec::new();
+    let mut words = words.iter();
+    while let Some(word) = words.next() {
+        match (*word, words.next()) {
+            ("--app", Some(rule)) => rules.push(*rule),
+            _ => return Err(format!("unexpected {word:?} after pair")),
+        }
+    }
+    if rules.is_empty() {
+        return Ok(Scope::all());
+    }
+    Scope::only(rules).map_err(|e| e.to_string())
 }
 
 /// Whom the home's relay may carry: the gateway, the phones and back ends

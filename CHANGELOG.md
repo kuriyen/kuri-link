@@ -21,6 +21,23 @@ published, so an app with a Flutter front end depends on a tag.
   `KURI-LINK:` followed by base32. Peer files and tickets written by 0.1.0 still
   read in later releases.
 
+## Unreleased
+
+- **A paired device can be limited to some apps or methods.** A `Scope` is
+  everything, or a list of rules, each `app` or `app/method`. `PeerSet`
+  keeps one per peer (`insert_scoped`, `scope`, `allows`, `entries`) and,
+  as an authorizer, refuses a request outside it. `Pairing::issue_scoped`
+  and `issue_with_key_scoped` issue tickets whose device gets that scope;
+  the scope stays on the issuing side and is not in the ticket. The pairing
+  door itself is not governed by a scope.
+- **Gateway:** `pair phone|browser --app APP[/METHOD]...` issues such a
+  ticket, and `status` shows what each phone may use.
+- **Peer files:** a line is a key, optionally followed by its scope's
+  rules. A key alone, as every earlier release wrote it, is everything, so
+  existing files read as before. A file with scopes is refused by an
+  earlier release when it opens it, rather than read as admitting more: to
+  go back to one, remove the rules first.
+
 ## 0.4.1 — 2026-12-05
 
 ### `kuri-link`

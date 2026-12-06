@@ -237,6 +237,96 @@ async fn the_gateway_pairs_both_sides_and_forwards_between_them() {
     back_end.shutdown().await;
 }
 
+/// A phone paired with `--app` may use what it names and nothing else, and
+/// keeps that scope across a restart of the gateway.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_phone_paired_with_app_may_use_only_what_it_names() {
+    let dir = Scratch::new();
+    let (gateway, _) = start(&dir.0);
+
+    assert!(command(&dir.0, &["pair", "back-end", "--app", "echo"]).is_err());
+    assert!(command(&dir.0, &["pair", "phone", "--app", "echo/"]).is_err());
+    assert!(command(&dir.0, &["status", "--app", "echo"]).is_err());
+
+    let back_end_ticket = ticket(&dir.0, "back-end");
+    let back_end = Node::builder()
+        .relays(Relays::None)
+        .serve(
+            "echo",
+            Methods::new()
+                .typed("read", |_, (): ()| async move { Ok(1u8) })
+                .typed("write", |_, (): ()| async move { Ok(2u8) }),
+        )
+        .serve(
+            "build",
+            Methods::new().typed("chat", |_, (): ()| async move { Ok(3u8) }),
+        )
+        .behind_gateway(back_end_ticket.addr.clone())
+        .bind()
+        .await
+        .unwrap();
+    back_end
+        .pair_gateway(&back_end_ticket)
+        .await
+        .expect("pairs");
+    let mut registration = back_end.registration().unwrap();
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        registration.wait_for(|r| *r == Registration::Registered),
+    )
+    .await
+    .expect("registers in time")
+    .unwrap();
+
+    let narrow: Ticket = command(&dir.0, &["pair", "phone", "--app", "echo/read"])
+        .expect("a ticket")
+        .trim()
+        .parse()
+        .unwrap();
+    let phone = Node::builder().relays(Relays::None).bind().await.unwrap();
+    let gateway_addr = phone.pair(&narrow).await.expect("the phone pairs");
+    let denied = |e: CallError| matches!(&e, CallError::Fault(f) if f.code == FaultCode::Denied);
+
+    let echo = phone.connect(gateway_addr.clone(), "echo").await.unwrap();
+    let read: u8 = echo.call_typed("read", &()).await.unwrap();
+    assert_eq!(read, 1);
+    let e = echo.call_typed::<(), u8>("write", &()).await.unwrap_err();
+    assert!(denied(e), "write is outside the scope");
+    let build = phone.connect(gateway_addr.clone(), "build").await.unwrap();
+    let e = build.call_typed::<(), u8>("chat", &()).await.unwrap_err();
+    assert!(denied(e), "build is outside the scope");
+
+    let status = command(&dir.0, &["status"]).unwrap();
+    assert!(
+        status.contains(&format!("{} may use echo/read", phone.id())),
+        "{status}"
+    );
+
+    // A second phone, paired without --app, may use everything.
+    let wide = Node::builder().relays(Relays::None).bind().await.unwrap();
+    wide.pair(&ticket(&dir.0, "phone")).await.expect("pairs");
+    let build = wide.connect(gateway_addr.clone(), "build").await.unwrap();
+    let chat: u8 = build.call_typed("chat", &()).await.unwrap();
+    assert_eq!(chat, 3);
+
+    // The scope is kept across a restart.
+    gateway.stop();
+    let (_gateway, _) = start(&dir.0);
+    let status = command(&dir.0, &["status"]).unwrap();
+    assert!(
+        status.contains(&format!("{} may use echo/read", phone.id())),
+        "{status}"
+    );
+    assert!(
+        status.contains(&format!("{} may use all", wide.id())),
+        "{status}"
+    );
+
+    phone.shutdown().await;
+    wide.shutdown().await;
+    back_end.shutdown().await;
+}
+
 /// A gateway that crashed closes nothing, and the one started in its place
 /// does not know the old connections. The back end behind it finds out from
 /// the silence on its own connection, and must do so within seconds: until
