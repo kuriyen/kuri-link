@@ -273,6 +273,12 @@ impl Pairing {
     /// As [`Pairing::issue`], for a device that may use only what `scope`
     /// names. The scope lives with the ticket on this side; the ticket itself
     /// does not carry it.
+    ///
+    /// A device already paired that redeems the ticket gets its scope in
+    /// place of the one it had, never a merge of the two: a device that had
+    /// everything and redeems a read-only ticket is read-only from then on.
+    /// To give it everything again, have it redeem a ticket from
+    /// [`Pairing::issue`].
     pub fn issue_scoped(&self, addr: PeerAddr, ttl: Duration, scope: Scope) -> Ticket {
         self.outstanding(addr, ttl.min(MAX_TTL), None, scope)
     }
@@ -847,6 +853,32 @@ mod tests {
             credential: Some(token),
         };
         futures_lite_block_on(pairing.authorize(req)).ok()
+    }
+
+    /// A device paired for one method of an app still reaches that app's
+    /// reserved methods, through which it follows the back end's address,
+    /// and no other method or app.
+    #[test]
+    fn a_scoped_device_follows_the_address_of_an_app_it_may_use() {
+        let peers = PeerSet::new();
+        let phone = NodeKey::generate().public();
+        peers
+            .insert_scoped(phone, Scope::only(["echo/read"]).unwrap())
+            .unwrap();
+        let pairing = Pairing::new(peers);
+        let ask = |app: &str, method: &str| {
+            let req = AuthRequest {
+                peer: phone,
+                app,
+                method,
+                credential: None,
+            };
+            futures_lite_block_on(pairing.authorize(req)).is_ok()
+        };
+        assert!(ask("echo", "read"));
+        assert!(ask("echo", crate::ADDR_METHOD));
+        assert!(!ask("echo", "write"));
+        assert!(!ask("build", crate::ADDR_METHOD));
     }
 
     fn futures_lite_block_on<T>(f: BoxFuture<'_, T>) -> T {

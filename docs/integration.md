@@ -488,6 +488,16 @@ address bar with `history.replaceState` once the page has read it. See
 [design.md](design.md#pairing-through-a-relay-tickets-with-a-temporary-key)
 for what it can and cannot do.
 
+**A device can be paired for some apps or methods only.** Issue its
+ticket with `Pairing::issue_scoped` or `issue_with_key_scoped`, or on the
+gateway with `--app`, repeated: `pair browser --app pub/get --app pub/list`
+pairs a page that may call those two methods of `pub` and nothing else, and
+`--app pub` would allow every method of `pub`. Which methods of an app only
+read is the app's to say. A device in a scope still follows the address of
+an app its scope names. Redeeming another ticket replaces its scope, it is
+not merged: to give a device everything again, pair it with a ticket that
+has no scope.
+
 **Pair first, then bind to the relay.** A relay that carries only paired keys
 refuses a node that connects before its key is paired, and after pairing that
 node's first call waits on its relay reconnect backoff. So a device that

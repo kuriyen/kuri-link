@@ -28,8 +28,12 @@ published, so an app with a Flutter front end depends on a tag.
   keeps one per peer (`insert_scoped`, `scope`, `allows`, `entries`) and,
   as an authorizer, refuses a request outside it. `Pairing::issue_scoped`
   and `issue_with_key_scoped` issue tickets whose device gets that scope;
-  the scope stays on the issuing side and is not in the ticket. The pairing
-  door itself is not governed by a scope.
+  the scope stays on the issuing side and is not in the ticket. A device
+  that redeems another ticket gets that ticket's scope in place of its own,
+  never a merge; a ticket with no scope gives everything back. The pairing
+  door is not governed by a scope, nor are Kuri Link's reserved methods
+  (such as following the back end's address) of an app the scope names.
+  An app's or method's name holding `/` or whitespace cannot be named.
 - **Gateway:** `pair phone|browser --app APP[/METHOD]...` issues such a
   ticket, and `status` shows what each phone may use.
 - **Peer files:** a line is a key, optionally followed by its scope's

@@ -63,8 +63,17 @@ struct Inner {
 ///
 /// Either everything, or a list of rules, each an application (`pub`) or one
 /// method of one (`pub/get`). Rules contain no whitespace and at most one
-/// `/`, and neither part is empty. Kuri Link's own pairing door is not
-/// governed by a scope: a device's scope says what it may use once paired.
+/// `/`, and neither part is empty, so an application or a method whose own
+/// name holds a `/` or whitespace cannot be named in a rule. A method not
+/// named is refused, so a method an application adds later is not granted
+/// by a rule written before it.
+///
+/// Kuri Link's own pairing door is not governed by a scope: a device's scope
+/// says what it may use once paired. Nor are Kuri Link's reserved methods of
+/// an application the scope names at all, such as
+/// [`ADDR_METHOD`](crate::ADDR_METHOD), through which a client follows the
+/// back end's address: a device allowed only `pub/get` still learns where
+/// `pub` has moved.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Scope {
     /// `None` is everything.
@@ -118,6 +127,11 @@ impl Scope {
         let Some(rules) = &self.rules else {
             return true;
         };
+        if method.starts_with(crate::node::RESERVED_PREFIX) {
+            return rules
+                .iter()
+                .any(|rule| rule.split_once('/').map_or(rule.as_str(), |(a, _)| a) == app);
+        }
         rules.iter().any(|rule| match rule.split_once('/') {
             None => rule == app,
             Some((a, m)) => a == app && m == method,
@@ -250,13 +264,16 @@ impl PeerSet {
     }
 
     /// Admits `peer` within `scope`, replacing the scope it had if it was
-    /// already admitted. Returns `false` if nothing changed.
+    /// already admitted: scopes are replaced, never merged. Returns `false`
+    /// if nothing changed.
     ///
     /// If the file cannot be written the error is returned, and the set in
     /// memory keeps whichever of the old and new scopes admits less, when one
     /// of them does: an insert is undone, a narrowing stands, and a widening
     /// is undone. Two scopes neither of which contains the other leave the
-    /// peer out of the set in memory, which never admits more than the file.
+    /// peer out of the set in memory, which never admits more than the file;
+    /// the next write then leaves it out of the file as well, so the device
+    /// must pair again.
     pub fn insert_scoped(&self, peer: PeerId, scope: Scope) -> io::Result<bool> {
         let mut inner = self.write();
         let old = inner.peers.insert(peer, scope.clone());
@@ -485,6 +502,9 @@ mod tests {
         assert!(!scope.allows("pub", "publish"));
         assert!(scope.allows("chat", "anything"));
         assert!(!scope.allows("pub-build", "chat"));
+        // Kuri Link's reserved methods of a named app, and no other app's.
+        assert!(scope.allows("pub", crate::ADDR_METHOD));
+        assert!(!scope.allows("pub-build", crate::ADDR_METHOD));
         assert!(Scope::all().allows("x", "y"));
         assert_eq!(scope.to_string(), "only chat pub/get pub/list");
         assert_eq!(Scope::all().to_string(), "all apps");
