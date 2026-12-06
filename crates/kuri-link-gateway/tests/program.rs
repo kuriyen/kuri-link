@@ -298,7 +298,7 @@ async fn a_phone_paired_with_app_may_use_only_what_it_names() {
 
     let status = command(&dir.0, &["status"]).unwrap();
     assert!(
-        status.contains(&format!("{} may use echo/read", phone.id())),
+        status.contains(&format!("{} may use only echo/read", phone.id())),
         "{status}"
     );
 
@@ -314,7 +314,7 @@ async fn a_phone_paired_with_app_may_use_only_what_it_names() {
     let (_gateway, _) = start(&dir.0);
     let status = command(&dir.0, &["status"]).unwrap();
     assert!(
-        status.contains(&format!("{} may use echo/read", phone.id())),
+        status.contains(&format!("{} may use only echo/read", phone.id())),
         "{status}"
     );
     assert!(

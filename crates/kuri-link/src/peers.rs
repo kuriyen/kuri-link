@@ -126,19 +126,16 @@ impl Scope {
 }
 
 impl fmt::Display for Scope {
-    /// `all apps`, which no list of rules can read as, or the rules
-    /// separated by spaces.
+    /// `all apps`, or `only` and the rules separated by spaces, which no
+    /// list of rules can be mistaken for.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match &self.rules {
             None => f.write_str("all apps"),
             Some(rules) => {
-                let mut first = true;
+                f.write_str("only")?;
                 for rule in rules {
-                    if !first {
-                        f.write_str(" ")?;
-                    }
+                    f.write_str(" ")?;
                     f.write_str(rule)?;
-                    first = false;
                 }
                 Ok(())
             }
@@ -489,9 +486,12 @@ mod tests {
         assert!(scope.allows("chat", "anything"));
         assert!(!scope.allows("pub-build", "chat"));
         assert!(Scope::all().allows("x", "y"));
-        assert_eq!(scope.to_string(), "chat pub/get pub/list");
+        assert_eq!(scope.to_string(), "only chat pub/get pub/list");
         assert_eq!(Scope::all().to_string(), "all apps");
-        assert_eq!(Scope::only(["all"]).unwrap().to_string(), "all");
+        assert_eq!(
+            Scope::only(["all", "apps"]).unwrap().to_string(),
+            "only all apps"
+        );
     }
 
     #[test]
@@ -537,11 +537,10 @@ mod tests {
     }
 
     /// A narrowing whose write failed is written by its retry, which changes
-    /// nothing in memory.
-    #[cfg(unix)]
+    /// nothing in memory. The write is made to fail by a directory where the
+    /// file goes, which no rename can replace, as root or not.
     #[test]
     fn retrying_a_failed_narrowing_writes_the_file() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = std::env::temp_dir().join(format!("kuri-link-retry-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("peers");
@@ -549,16 +548,12 @@ mod tests {
         let a = NodeKey::generate().public();
         set.insert(a).unwrap();
         let narrow = Scope::only(["echo/read"]).unwrap();
-        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o500)).unwrap();
-        let failed = set.insert_scoped(a, narrow.clone());
-        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
-        if failed.is_ok() {
-            // Root ignores the directory's mode; nothing to test here.
-            std::fs::remove_dir_all(&dir).unwrap();
-            return;
-        }
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        std::fs::write(path.join("in-the-way"), b"").unwrap();
+        assert!(set.insert_scoped(a, narrow.clone()).is_err());
         assert_eq!(set.scope(&a), Some(narrow.clone()), "a narrowing stands");
-        assert_eq!(PeerSet::open(&path).unwrap().scope(&a), Some(Scope::all()));
+        std::fs::remove_dir_all(&path).unwrap();
         assert!(!set.insert_scoped(a, narrow.clone()).unwrap());
         assert_eq!(PeerSet::open(&path).unwrap().scope(&a), Some(narrow));
         std::fs::remove_dir_all(&dir).unwrap();
