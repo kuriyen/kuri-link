@@ -64,9 +64,10 @@ struct Inner {
 /// Either everything, or a list of rules, each an application (`pub`) or one
 /// method of one (`pub/get`). Rules contain no whitespace and at most one
 /// `/`, and neither part is empty, so an application or a method whose own
-/// name holds a `/` or whitespace cannot be named in a rule. A method not
-/// named is refused, so a method an application adds later is not granted
-/// by a rule written before it.
+/// name holds a `/` or whitespace cannot be named in a rule. A rule for a
+/// whole application allows every method it has, including any it adds
+/// later; method rules (`pub/get`) allow only what they name, so a method
+/// added later is not granted by them.
 ///
 /// Kuri Link's own pairing door is not governed by a scope: a device's scope
 /// says what it may use once paired. Nor are Kuri Link's reserved methods of
