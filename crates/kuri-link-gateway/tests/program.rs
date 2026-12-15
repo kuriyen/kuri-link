@@ -337,6 +337,8 @@ async fn a_phone_paired_with_person_is_theirs_to_the_back_end() {
     assert!(command(&dir.0, &["pair", "back-end", "--person", "ana"]).is_err());
     assert!(command(&dir.0, &["status", "--person", "ana"]).is_err());
     assert!(command(&dir.0, &["pair", "phone", "--person", "Ana"]).is_err());
+    let twice = ["pair", "phone", "--person", "ana", "--person", "bo"];
+    assert!(command(&dir.0, &twice).is_err());
 
     let back_end_ticket = ticket(&dir.0, "back-end");
     let back_end = Node::builder()
@@ -378,14 +380,32 @@ async fn a_phone_paired_with_person_is_theirs_to_the_back_end() {
     let whose: Option<String> = echo.call_typed("whose", &()).await.unwrap();
     assert_eq!(whose.as_deref(), Some("ana"));
 
+    // A browser's ticket, redeemed through its temporary key, too.
+    let his: Ticket = command(&dir.0, &["pair", "browser", "--person", "bo"])
+        .expect("a ticket")
+        .trim()
+        .parse()
+        .unwrap();
+    let browser = Node::builder().relays(Relays::None).bind().await.unwrap();
+    browser.pair(&his).await.expect("the browser pairs");
+    let echo = browser.connect(gateway_addr.clone(), "echo").await.unwrap();
+    let whose: Option<String> = echo.call_typed("whose", &()).await.unwrap();
+    assert_eq!(whose.as_deref(), Some("bo"));
+
     let line = format!("{} ana's, may use only echo", phone.id());
-    assert!(command(&dir.0, &["status"]).unwrap().contains(&line));
+    let his_line = format!("{} bo's, may use all apps", browser.id());
+    let status = command(&dir.0, &["status"]).unwrap();
+    assert!(
+        status.contains(&line) && status.contains(&his_line),
+        "{status}"
+    );
     gateway.stop();
     let (_gateway, _) = start(&dir.0);
     let status = command(&dir.0, &["status"]).unwrap();
     assert!(status.contains(&line), "{status}");
 
     phone.shutdown().await;
+    browser.shutdown().await;
     back_end.shutdown().await;
 }
 

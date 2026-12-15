@@ -29,7 +29,7 @@ use crate::gateway::GATEWAY_APP;
 use crate::hooks::{AuthRequest, Authorizer, Caller, Denied, Origin};
 use crate::node::{CallError, Error, Node, Relays};
 use crate::peers::PeerSet;
-use crate::peers::{not_paired, out_of_scope, person_claims, Person, Scope};
+use crate::peers::{not_paired, Person, Scope};
 use crate::service::{AppError, Service};
 use crate::BoxFuture;
 
@@ -418,22 +418,27 @@ impl fmt::Debug for Pairing {
 
 impl Authorizer for Pairing {
     fn authorize<'a>(&'a self, req: AuthRequest<'a>) -> BoxFuture<'a, Result<Caller, Denied>> {
+        // Past the door, the peer set alone decides: it reads a key's scope
+        // and person at once, so an unpairing between the two never admits
+        // a request as no one's.
+        if req.app != self.door {
+            return self.peers.authorize(req);
+        }
         // Presented at the pairing door, a token is spent whatever happens
         // next, so one ticket can never admit a second device.
-        let door = req.app == self.door;
-        let ticket = if door && (req.method == PAIR_METHOD || req.method == PAIR_KEY_METHOD) {
+        let ticket = if req.method == PAIR_METHOD || req.method == PAIR_KEY_METHOD {
             req.credential.and_then(|token| self.redeem(token))
         } else {
             None
         };
-        let claims = if door && req.method == PAIR_KEY_METHOD {
+        let claims = if req.method == PAIR_KEY_METHOD {
             // Only the ticket's own temporary key, which the handshake proved,
             // and the method learns which ticket it came with.
             ticket
                 .filter(|ticket| ticket.temporary == Some(req.peer))
                 .map(|ticket| pair_key_claims(&ticket, req.credential.unwrap_or_default()))
                 .ok_or_else(|| not_paired(&req.peer))
-        } else if door {
+        } else {
             // A temporary key never pairs itself: it would outlive its ticket.
             // A redeemed ticket hands its scope to the method; a device
             // already paired may call the door without one, and keeps its own.
@@ -441,15 +446,6 @@ impl Authorizer for Pairing {
                 Some(ticket) => Ok(scope_claims(&ticket)),
                 None if self.peers.contains(&req.peer) => Ok(Value::Null),
                 None => Err(not_paired(&req.peer)),
-            }
-        } else {
-            match self.peers.scope(&req.peer) {
-                None => Err(not_paired(&req.peer)),
-                Some(scope) if scope.allows(req.app, req.method) => Ok(self
-                    .peers
-                    .person(&req.peer)
-                    .map_or(Value::Null, |person| person_claims(&person))),
-                Some(_) => Err(out_of_scope(&req)),
             }
         };
         Box::pin(async move {

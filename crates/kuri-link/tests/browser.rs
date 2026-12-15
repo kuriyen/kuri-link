@@ -10,7 +10,7 @@ use std::time::Duration;
 use iroh_relay::server::{Access, AccessControl, ClientRequest};
 use kuri_link::{
     CallError, FaultCode, Gateway, Methods, Node, NodeKey, Pairing, PeerAddr, PeerId, PeerSet,
-    Registration, RelayUrl, Relays, Scope, Value, PAIR_APP, PAIR_KEY_METHOD,
+    Person, Registration, RelayUrl, Relays, Scope, Value, PAIR_APP, PAIR_KEY_METHOD,
 };
 
 const APP: &str = "echo";
@@ -209,10 +209,17 @@ async fn a_browser_pairs_through_the_relay_and_its_temporary_key_reaches_nothing
         .with_credential(ticket.token.as_bytes().to_vec());
     assert!(denied(door.call(PAIR_KEY_METHOD, Value::Null).await));
 
-    // A ticket with a scope pairs its browser within it, by `pair-key` too,
-    // and its temporary key is not paired.
+    // A ticket with a scope and a person pairs its browser within the one
+    // and as the other's, by `pair-key` too, and its temporary key is not
+    // paired.
     let only_echo = Scope::only([format!("{APP}/echo")]).unwrap();
-    let scoped = phones.issue_with_key_scoped(home_addr.clone(), MINUTE, only_echo.clone());
+    let ana = Person::new("ana").unwrap();
+    let scoped = phones.issue_with_key_for(
+        home_addr.clone(),
+        MINUTE,
+        only_echo.clone(),
+        Some(ana.clone()),
+    );
     let scoped_temporary = scoped.key.clone().unwrap();
     let narrow_key = NodeKey::generate();
     let signer = Node::builder()
@@ -225,6 +232,7 @@ async fn a_browser_pairs_through_the_relay_and_its_temporary_key_reaches_nothing
     signer.pair(&scoped).await.expect("pairs within its scope");
     signer.shutdown().await;
     assert_eq!(phones.peers().scope(&narrow_key.public()), Some(only_echo));
+    assert_eq!(phones.peers().person(&narrow_key.public()), Some(ana));
     assert!(!phones.peers().contains(&scoped_temporary.public()));
     let narrow = relayed(narrow_key, &url).await;
     assert!(echo_at(&narrow, &home_addr, APP).await.is_ok(), "in scope");

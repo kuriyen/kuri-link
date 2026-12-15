@@ -164,6 +164,7 @@ async fn run() -> Result<(), String> {
         match arg.as_str() {
             "--dir" => dir = Some(PathBuf::from(value()?)),
             "--app" => scope.push(value()?),
+            "--person" if person.is_some() => return Err("--person names one person".into()),
             "--person" => {
                 person = Some(Person::new(value()?).map_err(|e| format!("--person: {e}"))?)
             }
