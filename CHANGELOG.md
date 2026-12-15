@@ -21,7 +21,7 @@ published, so an app with a Flutter front end depends on a tag.
   `KURI-LINK:` followed by base32. Peer files and tickets written by 0.1.0 still
   read in later releases.
 
-## Unreleased
+## 0.6.0 — 2026-12-15
 
 - **A paired device can belong to a person.** `Person` is a name in the
   home (1 to 64 bytes of `a-z`, `0-9`, `-`). `PeerSet::insert_for` and
