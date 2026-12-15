@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use kuri_link::{
     Allowlist, CallError, FaultCode, Gateway, Methods, Node, NodeKey, PairError, Pairing, PeerAddr,
-    PeerSet, Registration, RelayUrl, Relays, Value, GATEWAY_APP,
+    PeerSet, Person, Registration, RelayUrl, Relays, Scope, Value, GATEWAY_APP,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -22,7 +22,8 @@ fn loopback() -> SocketAddr {
     SocketAddr::from((Ipv4Addr::LOCALHOST, 0))
 }
 
-/// `echo`, `whoami`, which names the caller's key, and `upper`, a stream.
+/// `echo`, `whoami`, which names the caller's key, `whose`, which names the
+/// person the gateway says the caller is, and `upper`, a stream.
 fn echo(name: &'static str) -> Methods {
     Methods::new()
         .unary("echo", move |_caller, args| async move {
@@ -30,6 +31,9 @@ fn echo(name: &'static str) -> Methods {
         })
         .typed("whoami", |caller, (): ()| async move {
             Ok(caller.peer().map(|p| p.to_string()))
+        })
+        .typed("whose", |caller, (): ()| async move {
+            Ok(caller.person().map(|p| p.to_string()))
         })
         .duplex("upper", |_caller, _args, mut io| async move {
             let fail = |e: std::io::Error| kuri_link::AppError::Failed(e.to_string());
@@ -189,6 +193,42 @@ async fn a_phone_paired_with_the_gateway_reaches_the_back_end_behind_it() {
 
     phone.shutdown().await;
     camera.shutdown().await;
+    home.shutdown().await;
+}
+
+/// Whom the back end behind `gateway` hears `phone` is.
+async fn whose(phone: &Node, gateway: &Node) -> Option<String> {
+    let client = phone.connect(gateway.bound_addr(), APP).await.unwrap();
+    client.call_typed("whose", &()).await.unwrap()
+}
+
+/// A phone paired for a person is that person to every back end behind the
+/// gateway, from the gateway's word alone; one paired for no one is no one.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_back_end_hears_whose_phone_is_calling_from_the_gateway() {
+    let phones = Pairing::new(PeerSet::new());
+    let gateway = Gateway::new(PeerSet::new());
+    let home = gateway_node(&gateway, &phones, NodeKey::generate()).await;
+    let library = paired_back_end(&gateway, &home, NodeKey::generate(), "library").await;
+    let ana = Person::new("ana").unwrap();
+
+    let hers = phone().await;
+    let ticket = phones.issue_for(home.bound_addr(), MINUTE, Scope::all(), Some(ana.clone()));
+    hers.pair(&ticket).await.expect("her phone pairs");
+    let anyones = phone().await;
+    anyones
+        .pair(&phones.issue(home.bound_addr(), MINUTE))
+        .await
+        .expect("the other phone pairs");
+    assert_eq!(phones.peers().person(&hers.id()), Some(ana));
+    assert_eq!(phones.peers().person(&anyones.id()), None);
+
+    assert_eq!(whose(&hers, &home).await.as_deref(), Some("ana"));
+    assert_eq!(whose(&anyones, &home).await, None);
+
+    hers.shutdown().await;
+    anyones.shutdown().await;
+    library.shutdown().await;
     home.shutdown().await;
 }
 

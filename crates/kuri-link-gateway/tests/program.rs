@@ -327,6 +327,68 @@ async fn a_phone_paired_with_app_may_use_only_what_it_names() {
     back_end.shutdown().await;
 }
 
+/// A phone paired with `--person` is that person to the back end, in the
+/// gateway's claims, and stays theirs across a restart.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_phone_paired_with_person_is_theirs_to_the_back_end() {
+    let dir = Scratch::new();
+    let (gateway, _) = start(&dir.0);
+
+    assert!(command(&dir.0, &["pair", "back-end", "--person", "ana"]).is_err());
+    assert!(command(&dir.0, &["status", "--person", "ana"]).is_err());
+    assert!(command(&dir.0, &["pair", "phone", "--person", "Ana"]).is_err());
+
+    let back_end_ticket = ticket(&dir.0, "back-end");
+    let back_end = Node::builder()
+        .relays(Relays::None)
+        .serve(
+            "echo",
+            Methods::new().typed("whose", |caller, (): ()| async move {
+                Ok(caller.person().map(|p| p.to_string()))
+            }),
+        )
+        .behind_gateway(back_end_ticket.addr.clone())
+        .bind()
+        .await
+        .unwrap();
+    back_end
+        .pair_gateway(&back_end_ticket)
+        .await
+        .expect("pairs");
+    let mut registration = back_end.registration().unwrap();
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        registration.wait_for(|r| *r == Registration::Registered),
+    )
+    .await
+    .expect("registers in time")
+    .unwrap();
+
+    let hers: Ticket = command(
+        &dir.0,
+        &["pair", "phone", "--app", "echo", "--person", "ana"],
+    )
+    .expect("a ticket")
+    .trim()
+    .parse()
+    .unwrap();
+    let phone = Node::builder().relays(Relays::None).bind().await.unwrap();
+    let gateway_addr = phone.pair(&hers).await.expect("the phone pairs");
+    let echo = phone.connect(gateway_addr.clone(), "echo").await.unwrap();
+    let whose: Option<String> = echo.call_typed("whose", &()).await.unwrap();
+    assert_eq!(whose.as_deref(), Some("ana"));
+
+    let line = format!("{} ana's, may use only echo", phone.id());
+    assert!(command(&dir.0, &["status"]).unwrap().contains(&line));
+    gateway.stop();
+    let (_gateway, _) = start(&dir.0);
+    let status = command(&dir.0, &["status"]).unwrap();
+    assert!(status.contains(&line), "{status}");
+
+    phone.shutdown().await;
+    back_end.shutdown().await;
+}
+
 /// A gateway that crashed closes nothing, and the one started in its place
 /// does not know the old connections. The back end behind it finds out from
 /// the silence on its own connection, and must do so within seconds: until

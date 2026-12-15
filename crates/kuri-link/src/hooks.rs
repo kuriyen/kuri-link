@@ -7,6 +7,7 @@ use std::path::Path;
 use crate::addr::{NodeKey, PeerAddr, PeerId};
 use ciborium::Value;
 
+use crate::peers::Person;
 use crate::BoxFuture;
 
 /// Loads a node's secret key from `path`, creating one if the file does not
@@ -82,6 +83,29 @@ impl Caller {
         match self.origin {
             Origin::Peer(id) => Some(id),
             Origin::InProcess => None,
+        }
+    }
+
+    /// Whose the calling peer is, as the claims say: `{"person": NAME}`,
+    /// which a [`PeerSet`](crate::PeerSet) gives the peers it keeps for a
+    /// person. `None` when the claims name no one, or name someone in a
+    /// form that is not a [`Person`]'s.
+    ///
+    /// Behind a gateway, a back end with no authorizer of its own gets the
+    /// gateway's claims: there this is whom the gateway paired the device
+    /// for. Only claims from a trusted authorizer say anything; never read a
+    /// person from a request's own arguments.
+    pub fn person(&self) -> Option<Person> {
+        let Value::Map(entries) = &self.claims else {
+            return None;
+        };
+        let mut named = entries.iter().filter_map(|(k, v)| match (k, v) {
+            (Value::Text(k), v) if k == "person" => Some(v),
+            _ => None,
+        });
+        match (named.next(), named.next()) {
+            (Some(Value::Text(name)), None) => Person::new(name.as_str()).ok(),
+            _ => None,
         }
     }
 }

@@ -26,8 +26,9 @@ use crate::BoxFuture;
 /// changes the set often should do it on a blocking thread.
 ///
 /// Each peer is admitted within a [`Scope`]: every application, or only some
-/// applications or methods. In the file a peer's line is its key, followed by
-/// its scope's rules when it has any.
+/// applications or methods, and may belong to a [`Person`]. In the file a
+/// peer's line is its key, followed by its scope's rules when it has any,
+/// and by `@` and its person's name when it has one.
 ///
 /// As an [`Authorizer`] it admits exactly its members, each to its scope,
 /// re-checked on every request: a peer removed while connected is refused
@@ -52,6 +53,8 @@ impl Default for PeerSet {
 #[derive(Default)]
 struct Inner {
     peers: BTreeMap<PeerId, Scope>,
+    /// Whose each peer is, for the peers that belong to someone.
+    persons: BTreeMap<PeerId, Person>,
     file: Option<PathBuf>,
     /// The last write failed, so the file may admit more than memory does.
     /// The next call that changes nothing writes it again all the same, so a
@@ -166,6 +169,9 @@ fn check_rule(rule: &str) -> Result<(), ScopeError> {
     if rule.starts_with('#') {
         return bad("cannot start with #");
     }
+    if rule.starts_with(PERSON_MARK) {
+        return bad("cannot start with @, which marks a person");
+    }
     let mut parts = rule.split('/');
     let (app, method, rest) = (parts.next(), parts.next(), parts.next());
     if rest.is_some() {
@@ -175,6 +181,66 @@ fn check_rule(rule: &str) -> Result<(), ScopeError> {
         return bad("app or app/method, neither empty");
     }
     Ok(())
+}
+
+/// What starts a person's name in a peers file, and what no application's
+/// name may start with, so the two are never read for each other.
+pub const PERSON_MARK: char = '@';
+
+/// The longest name a person can have, in bytes.
+pub const MAX_PERSON: usize = 64;
+
+/// Whose a paired key is: a person's name in this home, `1` to
+/// [`MAX_PERSON`] bytes of lower-case ASCII letters, digits and `-`.
+///
+/// A node that admits a peer on behalf of a person says so in the claims of
+/// every request the peer makes, as `{"person": NAME}`; see
+/// [`Caller::person`](crate::Caller::person). A back end keeps what it keeps
+/// per person under this name, so a name once given should never be given
+/// to someone else.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Person(String);
+
+/// A name that is not a [`Person`]'s.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("{0}")]
+pub struct PersonError(String);
+
+impl Person {
+    pub fn new(name: impl Into<String>) -> Result<Self, PersonError> {
+        let name = name.into();
+        let fits = !name.is_empty()
+            && name.len() <= MAX_PERSON
+            && name
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
+        if fits {
+            Ok(Person(name))
+        } else {
+            Err(PersonError(format!(
+                "{name:?} is not a person's name: 1 to {MAX_PERSON} bytes of \
+                 a-z, 0-9 and -"
+            )))
+        }
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for Person {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl FromStr for Person {
+    type Err = PersonError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Person::new(s)
+    }
 }
 
 impl PeerSet {
@@ -189,14 +255,15 @@ impl PeerSet {
     /// annotated by hand; annotations do not survive the next change.
     pub fn open(path: impl Into<PathBuf>) -> io::Result<Self> {
         let path = path.into();
-        let peers = match std::fs::read_to_string(&path) {
+        let (peers, persons) = match std::fs::read_to_string(&path) {
             Ok(text) => parse(&text)?,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => BTreeMap::new(),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Default::default(),
             Err(e) => return Err(e),
         };
         Ok(PeerSet {
             inner: Arc::new(RwLock::new(Inner {
                 peers,
+                persons,
                 file: Some(path),
                 stale: false,
             })),
@@ -211,6 +278,16 @@ impl PeerSet {
     /// The scope `peer` is admitted within, if it is admitted.
     pub fn scope(&self, peer: &PeerId) -> Option<Scope> {
         self.read().peers.get(peer).cloned()
+    }
+
+    /// Whose `peer` is, if it is admitted and belongs to someone.
+    pub fn person(&self, peer: &PeerId) -> Option<Person> {
+        let inner = self.read();
+        inner
+            .peers
+            .contains_key(peer)
+            .then(|| inner.persons.get(peer).cloned())
+            .flatten()
     }
 
     /// Whether `peer` is admitted, to `method` of `app`.
@@ -276,13 +353,33 @@ impl PeerSet {
     /// the next write then leaves it out of the file as well, so the device
     /// must pair again.
     pub fn insert_scoped(&self, peer: PeerId, scope: Scope) -> io::Result<bool> {
+        self.insert_for(peer, scope, None)
+    }
+
+    /// As [`PeerSet::insert_scoped`], and makes `peer` `person`'s. With no
+    /// `person`, a peer already admitted stays whose it was, and a new one
+    /// belongs to no one. Returns `false` if nothing changed.
+    ///
+    /// If the file cannot be written, the scope is kept as
+    /// [`PeerSet::insert_scoped`] keeps it, and the person goes back to whom
+    /// it was.
+    pub fn insert_for(
+        &self,
+        peer: PeerId,
+        scope: Scope,
+        person: Option<Person>,
+    ) -> io::Result<bool> {
         let mut inner = self.write();
+        let old_person = inner.persons.get(&peer).cloned();
+        let new_person = person.or_else(|| old_person.clone());
         let old = inner.peers.insert(peer, scope.clone());
-        if old.as_ref() == Some(&scope) {
+        if old.as_ref() == Some(&scope) && new_person == old_person {
             inner.retry()?;
             return Ok(false);
         }
+        inner.set_person(peer, new_person);
         if let Err(e) = inner.persist() {
+            inner.set_person(peer, old_person);
             match old {
                 Some(old) if narrower_or_equal(&scope, &old) => {
                     self.changed();
@@ -292,6 +389,7 @@ impl PeerSet {
                 }
                 _ => {
                     inner.peers.remove(&peer);
+                    inner.persons.remove(&peer);
                     self.changed();
                 }
             }
@@ -314,6 +412,7 @@ impl PeerSet {
             inner.retry()?;
             return Ok(false);
         }
+        inner.persons.remove(peer);
         self.changed();
         inner.persist()?;
         Ok(true)
@@ -353,18 +452,31 @@ impl fmt::Debug for PeerSet {
 
 impl Authorizer for PeerSet {
     fn authorize<'a>(&'a self, req: AuthRequest<'a>) -> BoxFuture<'a, Result<Caller, Denied>> {
-        let verdict = match self.scope(&req.peer) {
-            None => Err(not_paired(&req.peer)),
-            Some(scope) if scope.allows(req.app, req.method) => Ok(()),
-            Some(_) => Err(out_of_scope(&req)),
+        let verdict = {
+            let inner = self.read();
+            match inner.peers.get(&req.peer) {
+                None => Err(not_paired(&req.peer)),
+                Some(scope) if scope.allows(req.app, req.method) => {
+                    Ok(inner.persons.get(&req.peer).cloned())
+                }
+                Some(_) => Err(out_of_scope(&req)),
+            }
         };
         Box::pin(async move {
-            verdict.map(|()| Caller {
+            verdict.map(|person| Caller {
                 origin: Origin::Peer(req.peer),
-                claims: Value::Null,
+                claims: person.map_or(Value::Null, |person| person_claims(&person)),
             })
         })
     }
+}
+
+/// The claims a request from `person`'s peer carries.
+pub(crate) fn person_claims(person: &Person) -> Value {
+    Value::Map(vec![(
+        Value::Text("person".into()),
+        Value::Text(person.as_str().into()),
+    )])
 }
 
 /// Whether everything `a` allows, `b` allows too.
@@ -394,6 +506,13 @@ pub(crate) fn out_of_scope(req: &AuthRequest<'_>) -> Denied {
 }
 
 impl Inner {
+    fn set_person(&mut self, peer: PeerId, person: Option<Person>) {
+        match person {
+            Some(person) => self.persons.insert(peer, person),
+            None => self.persons.remove(&peer),
+        };
+    }
+
     /// Writes the file again if the last write failed.
     fn retry(&mut self) -> io::Result<()> {
         if self.stale {
@@ -419,13 +538,23 @@ impl Inner {
                 text.push(' ');
                 text.push_str(rule);
             }
+            if let Some(person) = self.persons.get(peer) {
+                text.push(' ');
+                text.push(PERSON_MARK);
+                text.push_str(person.as_str());
+            }
             text.push('\n');
         }
         write_atomically(path, text.as_bytes())
     }
 }
 
-fn parse(text: &str) -> io::Result<BTreeMap<PeerId, Scope>> {
+type Parsed = (BTreeMap<PeerId, Scope>, BTreeMap<PeerId, Person>);
+
+/// A peers file: each line a key, its rules, and at most one `@NAME`, which
+/// may stand anywhere after the key (a node from before persons keeps it as
+/// a rule and writes rules back sorted, `@` first).
+fn parse(text: &str) -> io::Result<Parsed> {
     let invalid = |why: String| io::Error::new(io::ErrorKind::InvalidData, why);
     let entries = text
         .lines()
@@ -435,23 +564,36 @@ fn parse(text: &str) -> io::Result<BTreeMap<PeerId, Scope>> {
             let mut words = line.split_whitespace();
             let key = words.next().unwrap_or_default();
             let peer = PeerId::from_str(key).map_err(|e| invalid(format!("peer {key}: {e}")))?;
-            let rules: Vec<&str> = words.collect();
+            let (named, rules): (Vec<&str>, Vec<&str>) =
+                words.partition(|word| word.starts_with(PERSON_MARK));
+            let person = match named.as_slice() {
+                [] => None,
+                [name] => Some(
+                    Person::new(&name[PERSON_MARK.len_utf8()..])
+                        .map_err(|e| invalid(format!("peer {key}: {e}")))?,
+                ),
+                _ => return Err(invalid(format!("peer {key}: more than one person"))),
+            };
             let scope = if rules.is_empty() {
                 Scope::all()
             } else {
                 Scope::only(rules).map_err(|e| invalid(format!("peer {key}: {e}")))?
             };
-            Ok((peer, scope))
+            Ok((peer, scope, person))
         })
         .collect::<io::Result<Vec<_>>>()?;
     let mut peers = BTreeMap::new();
-    for (peer, scope) in entries {
+    let mut persons = BTreeMap::new();
+    for (peer, scope, person) in entries {
         // Two lines for one key would leave its scope to their order.
         if peers.insert(peer, scope).is_some() {
             return Err(invalid(format!("peer {peer} is listed twice")));
         }
+        if let Some(person) = person {
+            persons.insert(peer, person);
+        }
     }
-    Ok(peers)
+    Ok((peers, persons))
 }
 
 /// Writes `bytes` beside `path`, then renames over it, so a reader sees the
@@ -578,6 +720,162 @@ mod tests {
         assert!(!set.insert_scoped(a, narrow.clone()).unwrap());
         assert_eq!(PeerSet::open(&path).unwrap().scope(&a), Some(narrow));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_persons_name_is_lower_case_letters_digits_and_dashes() {
+        for name in ["ana", "bo-2", "x", &"a".repeat(MAX_PERSON)] {
+            assert!(Person::new(name).is_ok(), "{name:?}");
+        }
+        for name in [
+            "",
+            "Ana",
+            "ana bo",
+            "ana_bo",
+            "@ana",
+            "é",
+            &"a".repeat(MAX_PERSON + 1),
+        ] {
+            assert!(Person::new(name).is_err(), "{name:?}");
+        }
+        assert!(
+            Scope::only(["@ana"]).is_err(),
+            "@ marks a person, never a rule"
+        );
+    }
+
+    /// A node from before persons keeps `@NAME` as a rule and writes rules
+    /// back sorted, which puts it first; it is read the same wherever it is.
+    #[test]
+    fn a_person_is_read_anywhere_on_the_line_and_written_last() {
+        let dir = std::env::temp_dir().join(format!("kuri-link-person-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("peers");
+        let [a, b, c, d] = [(); 4].map(|()| NodeKey::generate().public());
+        std::fs::write(
+            &path,
+            format!("{a} @ana pub/get\n{b} pub/get @bo pub/put\n{c} @cy\n{d} pub\n"),
+        )
+        .unwrap();
+        let set = PeerSet::open(&path).unwrap();
+        let ana = Person::new("ana").unwrap();
+        assert_eq!(set.person(&a), Some(ana.clone()));
+        assert_eq!(set.scope(&a), Some(Scope::only(["pub/get"]).unwrap()));
+        assert_eq!(set.person(&b), Some(Person::new("bo").unwrap()));
+        assert_eq!(
+            set.scope(&b),
+            Some(Scope::only(["pub/get", "pub/put"]).unwrap())
+        );
+        assert_eq!(set.person(&c), Some(Person::new("cy").unwrap()));
+        assert_eq!(
+            set.scope(&c),
+            Some(Scope::all()),
+            "a person alone is no rule"
+        );
+        assert_eq!(set.person(&d), None);
+        // Any change writes the whole file, each person last on its line.
+        set.remove(&d).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains(&format!("{a} pub/get @ana\n")), "{text}");
+        assert!(
+            text.contains(&format!("{b} pub/get pub/put @bo\n")),
+            "{text}"
+        );
+        assert!(text.contains(&format!("{c} @cy\n")), "{text}");
+        assert_eq!(PeerSet::open(&path).unwrap().person(&a), Some(ana));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_line_with_two_persons_or_a_bad_one_is_refused() {
+        let dir = std::env::temp_dir().join(format!("kuri-link-persons-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("peers");
+        let a = NodeKey::generate().public();
+        for line in [
+            format!("{a} @ana @bo\n"),
+            format!("{a} @Ana\n"),
+            format!("{a} @\n"),
+        ] {
+            std::fs::write(&path, &line).unwrap();
+            assert!(PeerSet::open(&path).is_err(), "{line:?}");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn pairing_again_keeps_whose_a_key_is_unless_it_names_someone() {
+        let set = PeerSet::new();
+        let a = NodeKey::generate().public();
+        let (ana, bo) = (Person::new("ana").unwrap(), Person::new("bo").unwrap());
+        assert!(set.insert_for(a, Scope::all(), Some(ana.clone())).unwrap());
+        let narrow = Scope::only(["pub/get"]).unwrap();
+        assert!(set.insert_scoped(a, narrow.clone()).unwrap());
+        assert_eq!(set.person(&a), Some(ana.clone()), "kept");
+        assert!(
+            !set.insert_for(a, narrow.clone(), Some(ana)).unwrap(),
+            "nothing changed"
+        );
+        assert!(
+            set.insert_for(a, narrow, Some(bo.clone())).unwrap(),
+            "only the person changed"
+        );
+        assert_eq!(set.person(&a), Some(bo));
+        set.remove(&a).unwrap();
+        set.insert(a).unwrap();
+        assert_eq!(set.person(&a), None, "unpaired is forgotten, person too");
+    }
+
+    #[test]
+    fn a_persons_requests_carry_their_name_and_no_one_elses_carry_any() {
+        let set = PeerSet::new();
+        let (a, b) = (NodeKey::generate().public(), NodeKey::generate().public());
+        set.insert_for(a, Scope::all(), Some(Person::new("ana").unwrap()))
+            .unwrap();
+        set.insert(b).unwrap();
+        let ask = |peer| {
+            let req = AuthRequest {
+                peer,
+                app: "pub",
+                method: "get",
+                credential: None,
+            };
+            tokio::runtime::Builder::new_current_thread()
+                .build()
+                .unwrap()
+                .block_on(set.authorize(req))
+                .unwrap()
+        };
+        let theirs = ask(a);
+        assert_eq!(theirs.person(), Some(Person::new("ana").unwrap()));
+        assert_eq!(theirs.claims, person_claims(&Person::new("ana").unwrap()));
+        assert_eq!(ask(b).claims, Value::Null);
+        assert_eq!(ask(b).person(), None);
+    }
+
+    /// Claims name a person only as one `person` entry holding a name that
+    /// is a person's.
+    #[test]
+    fn a_caller_is_someone_only_by_one_well_formed_name() {
+        let caller = |claims| Caller {
+            origin: Origin::InProcess,
+            claims,
+        };
+        let text = |s: &str| Value::Text(s.into());
+        let one = Value::Map(vec![(text("person"), text("ana"))]);
+        assert_eq!(caller(one).person(), Some(Person::new("ana").unwrap()));
+        for claims in [
+            Value::Null,
+            text("ana"),
+            Value::Map(vec![(text("person"), text("Ana"))]),
+            Value::Map(vec![(text("person"), Value::Integer(1.into()))]),
+            Value::Map(vec![
+                (text("person"), text("ana")),
+                (text("person"), text("bo")),
+            ]),
+        ] {
+            assert_eq!(caller(claims.clone()).person(), None, "{claims:?}");
+        }
     }
 
     #[test]

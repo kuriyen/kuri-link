@@ -498,6 +498,20 @@ an app its scope names. Redeeming another ticket replaces its scope, it is
 not merged: to give a device everything again, pair it with a ticket that
 has no scope.
 
+**A device can be paired as a person's.** Issue its ticket with
+`Pairing::issue_for` or `issue_with_key_for`, or on the gateway with
+`--person NAME`: `pair browser --person ana --app pub` pairs a page that is
+ana's. Every request the device makes then carries `{"person": "ana"}` in
+its claims, and a back end behind the gateway reads it with
+`caller.person()` and keeps what it keeps per person (a reader's place in a
+book, a list of their own) under that name, the same for each of ana's
+devices. Read a person only from the claims, never from a request's
+arguments, and only behind the gateway or an authorizer of your own. A name
+is 1 to 64 bytes of `a-z`, `0-9` and `-`; give it to one person and never
+again to another, since back ends keep things under it. A device paired again
+without a person stays whose it was. In a peers file the person is the word
+`@NAME` on the key's line; no app's name starts with `@`.
+
 **Pair first, then bind to the relay.** A relay that carries only paired keys
 refuses a node that connects before its key is paired, and after pairing that
 node's first call waits on its relay reconnect backoff. So a device that

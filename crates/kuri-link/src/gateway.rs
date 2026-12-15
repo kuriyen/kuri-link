@@ -494,6 +494,14 @@ fn app_names(args: Value) -> Result<Vec<String>, Fault> {
         if app == GATEWAY_APP || app == PAIR_APP {
             return Err(bad(format!("the application name {app:?} is reserved")));
         }
+        // A peers file marks a person with it, and a node from before persons
+        // reads that mark as an app rule: no app may be the one it names.
+        if app.starts_with(crate::PERSON_MARK) {
+            return Err(bad(format!(
+                "{app:?} is not an application name: {} marks a person",
+                crate::PERSON_MARK
+            )));
+        }
     }
     Ok(apps.into_iter().collect())
 }
@@ -858,6 +866,8 @@ mod tests {
             &["line\nbreak"],
             &[GATEWAY_APP],
             &[PAIR_APP],
+            &["@ana"],
+            &["camera", "@ana"],
         ] {
             let fault = app_names(args(refused)).unwrap_err();
             assert_eq!(fault.code, FaultCode::BadRequest, "{refused:?}: {fault}");

@@ -21,6 +21,26 @@ published, so an app with a Flutter front end depends on a tag.
   `KURI-LINK:` followed by base32. Peer files and tickets written by 0.1.0 still
   read in later releases.
 
+## Unreleased
+
+- **A paired device can belong to a person.** `Person` is a name in the
+  home (1 to 64 bytes of `a-z`, `0-9`, `-`). `PeerSet::insert_for` and
+  `person`, and `Pairing::issue_for` and `issue_with_key_for`, keep a
+  device as someone's; re-pairing without a person keeps whose it was.
+  The authorizer then puts `{"person": NAME}` in the claims of each of its
+  requests, and `Caller::person` reads it, so a back end behind a gateway
+  learns whose device is calling from the gateway alone. The gateway
+  program takes `--person NAME` with `pair phone|browser` and shows each
+  phone's person in `status`.
+- **Peers files mark a person with `@NAME`**, anywhere after the key on its
+  line, written last; a line with two is refused. 0.5.0 reads such a line
+  as one more app rule, which narrows a key paired for everything and adds
+  one rule to a key with rules: a node that goes back a version admits no
+  more than before, unless a back end there registered an app named
+  `@NAME`.
+- **No application name or scope rule may start with `@`**: a gateway
+  refuses to register one, and `Scope::only` refuses the rule.
+
 ## 0.5.0 — 2026-12-06
 
 - **A paired device can be limited to some apps or methods.** A `Scope` is

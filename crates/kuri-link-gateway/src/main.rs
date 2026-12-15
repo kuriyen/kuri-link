@@ -4,7 +4,7 @@
 //! ```text
 //! kuri-link-gateway [--dir DIR] [--port PORT] [--bind ADDR] [--relay URL]...
 //!                   [--port-mapping] [--local-discovery] [--relay-access ADDR]
-//! kuri-link-gateway [--dir DIR] pair phone|browser [--app APP[/METHOD]]...
+//! kuri-link-gateway [--dir DIR] pair phone|browser [--app APP[/METHOD]]... [--person NAME]
 //! kuri-link-gateway [--dir DIR] pair back-end
 //! kuri-link-gateway [--dir DIR] status
 //! kuri-link-gateway [--dir DIR] unpair KEY
@@ -70,8 +70,18 @@
 //! Without it the device may use every app behind the gateway. Which methods
 //! of an app only read is the app's to say; the gateway knows only names.
 //!
+//! `--person NAME` pairs the device as that person's: the gateway then tells
+//! every back end it forwards the device's requests to whose it is, in the
+//! claims, as `{"person": NAME}`, and a back end that keeps things per person
+//! (where each reader is in a book) keeps them under NAME. A name is 1 to 64
+//! bytes of a-z, 0-9 and `-`; give one name to one person only, and never
+//! again to someone else. A device paired again without `--person` stays
+//! whose it was. In the phones file a person is the word `@NAME` on the
+//! key's line.
+//!
 //! `status` lists the apps that back ends registered and whether each is
-//! served now, then the paired phones, each with what it may use, and back
+//! served now, then the paired phones, each with what it may use and whose
+//! it is, and back
 //! ends. `unpair KEY` removes a
 //! phone or a back end by the key `status` shows: a phone is refused from its
 //! next request, and a back end's registration ends at once and its apps are
@@ -91,7 +101,7 @@ use hyper::service::service_fn;
 use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::rt::{TokioIo, TokioTimer};
 use kuri_link::{
-    Gateway, Node, Pairing, PeerAddr, PeerId, PeerSet, Reach, RelayUrl, Relays, Scope,
+    Gateway, Node, Pairing, PeerAddr, PeerId, PeerSet, Person, Reach, RelayUrl, Relays, Scope,
 };
 use qrcode::render::unicode::Dense1x2;
 use qrcode::QrCode;
@@ -121,7 +131,7 @@ const USAGE: &str = "usage: kuri-link-gateway [--dir DIR] [--port PORT] [--bind 
                      [--relay URL]... [--port-mapping] [--local-discovery] \
                      [--relay-access ADDR]\n       \
                      kuri-link-gateway [--dir DIR] pair phone|browser [--app APP[/METHOD]]... \
-                     | pair back-end | status | unpair KEY";
+                     [--person NAME] | pair back-end | status | unpair KEY";
 
 #[tokio::main]
 async fn main() {
@@ -147,12 +157,16 @@ async fn run() -> Result<(), String> {
     let mut options = Options::default();
     let mut command = Vec::new();
     let mut scope = Vec::new();
+    let mut person = None;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         let mut value = || args.next().ok_or(format!("{arg} needs a value"));
         match arg.as_str() {
             "--dir" => dir = Some(PathBuf::from(value()?)),
             "--app" => scope.push(value()?),
+            "--person" => {
+                person = Some(Person::new(value()?).map_err(|e| format!("--person: {e}"))?)
+            }
             "--port" => options.port = Some(value()?.parse().map_err(|e| format!("--port: {e}"))?),
             "--bind" => options.bind = Some(value()?.parse().map_err(|e| format!("--bind: {e}"))?),
             "--relay" => options
@@ -188,6 +202,9 @@ async fn run() -> Result<(), String> {
     if !scope.is_empty() && words.first() != Some(&"pair") {
         return Err("--app goes with pair phone or pair browser".into());
     }
+    if person.is_some() && !matches!(words.as_slice(), ["pair", "phone" | "browser"]) {
+        return Err("--person goes with pair phone or pair browser".into());
+    }
     match words.as_slice() {
         [] => serve(&dir, options).await,
         ["pair", "phone" | "browser" | "back-end"] => {
@@ -202,6 +219,10 @@ async fn run() -> Result<(), String> {
             for rule in &scope {
                 line.push_str(" --app ");
                 line.push_str(rule);
+            }
+            if let Some(person) = &person {
+                line.push_str(" --person ");
+                line.push_str(person.as_str());
             }
             let ticket = ask(&dir, &line).await?;
             let ticket = ticket.trim();
@@ -458,13 +479,14 @@ impl Home {
         let words: Vec<&str> = line.split_whitespace().collect();
         match words.as_slice() {
             ["pair", device @ ("phone" | "browser"), rest @ ..] => {
-                let scope = scope_of(rest)?;
-                tracing::info!(%scope, "issued a ticket for a {device}");
+                let (scope, person) = grant_of(rest)?;
+                tracing::info!(%scope, person = ?person.as_ref().map(Person::as_str), "issued a ticket for a {device}");
                 let ticket = if *device == "phone" {
-                    self.phones.issue_scoped(self.addr(), TICKET_TTL, scope)
+                    self.phones
+                        .issue_for(self.addr(), TICKET_TTL, scope, person)
                 } else {
                     self.phones
-                        .issue_with_key_scoped(self.addr(), TICKET_TTL, scope)
+                        .issue_with_key_for(self.addr(), TICKET_TTL, scope, person)
                 };
                 Ok(format!("{ticket}\n"))
             }
@@ -520,10 +542,14 @@ impl Home {
             let state = if app.online { "served" } else { "offline" };
             out.push_str(&format!("  {} {state} by {}\n", app.name, app.owner));
         }
-        let phones = self.phones.peers().entries();
+        let peers = self.phones.peers();
+        let phones = peers.entries();
         out.push_str(&format!("phones ({}):\n", phones.len()));
         for (peer, scope) in phones {
-            out.push_str(&format!("  {peer} may use {scope}\n"));
+            match peers.person(&peer) {
+                Some(person) => out.push_str(&format!("  {peer} {person}'s, may use {scope}\n")),
+                None => out.push_str(&format!("  {peer} may use {scope}\n")),
+            }
         }
         let back_ends = self.gateway.pairing().peers().peers();
         out.push_str(&format!("back ends ({}):\n", back_ends.len()));
@@ -535,19 +561,24 @@ impl Home {
 }
 
 /// The scope a `pair` command's `--app` words name: everything if none.
-fn scope_of(words: &[&str]) -> Result<Scope, String> {
+/// What a `pair` line gives the device: its scope, and whose it is.
+fn grant_of(words: &[&str]) -> Result<(Scope, Option<Person>), String> {
     let mut rules = Vec::new();
+    let mut person = None;
     let mut words = words.iter();
     while let Some(word) = words.next() {
         match (*word, words.next()) {
             ("--app", Some(rule)) => rules.push(*rule),
+            ("--person", Some(name)) if person.is_none() => {
+                person = Some(Person::new(*name).map_err(|e| e.to_string())?)
+            }
             _ => return Err(format!("unexpected {word:?} after pair")),
         }
     }
     if rules.is_empty() {
-        return Ok(Scope::all());
+        return Ok((Scope::all(), person));
     }
-    Scope::only(rules).map_err(|e| e.to_string())
+    Ok((Scope::only(rules).map_err(|e| e.to_string())?, person))
 }
 
 /// Whom the home's relay may carry: the gateway, the phones and back ends
