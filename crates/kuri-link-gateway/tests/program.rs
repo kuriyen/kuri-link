@@ -80,7 +80,12 @@ fn command(dir: &Path, args: &[&str]) -> Result<String, String> {
 }
 
 fn ticket(dir: &Path, who: &str) -> Ticket {
-    command(dir, &["pair", who])
+    let all: &[&str] = if who == "back-end" {
+        &[]
+    } else {
+        &["--all-apps"]
+    };
+    command(dir, &[&["pair", who], all].concat())
         .expect("a ticket")
         .trim()
         .parse()
@@ -245,7 +250,16 @@ async fn a_phone_paired_with_app_may_use_only_what_it_names() {
     let (gateway, _) = start(&dir.0);
 
     assert!(command(&dir.0, &["pair", "back-end", "--app", "echo"]).is_err());
+    assert!(command(&dir.0, &["pair", "back-end", "--all-apps"]).is_err());
     assert!(command(&dir.0, &["pair", "phone", "--app", "echo/"]).is_err());
+    // Nothing is granted without being named: no default of every app.
+    for who in ["phone", "browser"] {
+        let e = command(&dir.0, &["pair", who]).unwrap_err();
+        assert!(e.contains("--all-apps"), "{e}");
+        let e = command(&dir.0, &["pair", who, "--person", "ana"]).unwrap_err();
+        assert!(e.contains("--all-apps"), "{e}");
+        assert!(command(&dir.0, &["pair", who, "--app", "echo", "--all-apps"]).is_err());
+    }
     assert!(command(&dir.0, &["status", "--app", "echo"]).is_err());
 
     let back_end_ticket = ticket(&dir.0, "back-end");
@@ -381,7 +395,7 @@ async fn a_phone_paired_with_person_is_theirs_to_the_back_end() {
     assert_eq!(whose.as_deref(), Some("ana"));
 
     // A browser's ticket, redeemed through its temporary key, too.
-    let his: Ticket = command(&dir.0, &["pair", "browser", "--person", "bo"])
+    let his: Ticket = command(&dir.0, &["pair", "browser", "--all-apps", "--person", "bo"])
         .expect("a ticket")
         .trim()
         .parse()

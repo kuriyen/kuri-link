@@ -177,7 +177,7 @@ async function main() {
   });
   await new Promise((ok) => page.listen(pagePort, "127.0.0.1", ok));
 
-  const ticket = ticketOf(await gatewayCmd("pair", "browser"));
+  const ticket = ticketOf(await gatewayCmd("pair", "browser", "--app", "echo"));
   const url = `http://127.0.0.1:${pagePort}/index.html#${ticket}`;
 
   const profile = join(dir, "chrome");

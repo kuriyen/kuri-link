@@ -21,6 +21,15 @@ published, so an app with a Flutter front end depends on a tag.
   `KURI-LINK:` followed by base32. Peer files and tickets written by 0.1.0 still
   read in later releases.
 
+## Unreleased
+
+- **Breaking, gateway program:** `pair phone` and `pair browser` name what
+  the device may use, with `--app APP[/METHOD]` or with `--all-apps` for
+  every app behind the gateway. Leaving both out, which used to grant every
+  app, is refused, so no device is given more than it needs by default.
+  Devices already paired keep their scope; `status` still shows those that
+  may use all apps.
+
 ## 0.6.0 — 2026-12-15
 
 - **A paired device can belong to a person.** `Person` is a name in the
