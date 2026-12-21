@@ -4,9 +4,10 @@
 //! ```text
 //! kuri-link-gateway [--dir DIR] [--port PORT] [--bind ADDR] [--relay URL]...
 //!                   [--port-mapping] [--local-discovery] [--relay-access ADDR]
-//! kuri-link-gateway [--dir DIR] pair phone|browser (--app APP[/METHOD]]... | --all-apps) [--person NAME] [--role ROLE]
+//! kuri-link-gateway [--dir DIR] pair phone|browser (--app APP[/METHOD]]... | --all-apps) [--person NAME [--adult | --owner]] [--role ROLE]
 //! kuri-link-gateway [--dir DIR] pair service NAME (--app APP[/METHOD]]... | --all-apps)
 //! kuri-link-gateway [--dir DIR] pair back-end
+//! kuri-link-gateway [--dir DIR] household [set NUMBER WORD...]
 //! kuri-link-gateway [--dir DIR] status
 //! kuri-link-gateway [--dir DIR] unpair KEY
 //! ```
@@ -105,6 +106,31 @@
 //! service stays that service's. In the phones file it is the word
 //! `@service:NAME`, and such a client is listed among the phones.
 //!
+//! **The household.** Every request a device makes also claims who it is
+//! in the home: `household`, whether its person lives there; `minor`; and
+//! `owner`. What the gateway's copy of the household does not hold is the
+//! narrowest: not in the household, a minor, not an owner. The copy is kept
+//! in DIR as `household`.
+//!
+//! The home's setup keeps the household and brings the copy up to date with
+//! `household set NUMBER WORD...`, through the same socket, flags first:
+//! each person as `NAME=minor`, `NAME=adult` or `NAME=owner`, and each name
+//! removed from the household as `NAME=removed`. A number older than the
+//! copy's is refused, as is the copy's own number saying something else, a
+//! removed name back in the household, and a removed name no longer said to
+//! be removed. From then on the copy is setup's alone. A name removed is
+//! never given again: `pair` refuses `--person` for it, and a ticket issued
+//! for it before the removal pairs no one. And when the gateway starts again
+//! with a copy setup gave, it serves no device at all, and pairs none for a
+//! person, until setup has given the copy again; services' clients are
+//! served at once, so setup is never shut out. `household` alone shows the
+//! copy.
+//!
+//! Until setup first gives one, the copy is made by hand: `--person NAME`
+//! adds NAME to it as a minor, `--adult` or `--owner` with it says
+//! otherwise, and whoever types the pairing chose. Once setup has given the
+//! household, `--adult` and `--owner` are refused.
+//!
 //! `status` lists the apps that back ends registered and whether each is
 //! served now, then the paired phones, each with what it may use and whose
 //! it is, and back
@@ -127,8 +153,8 @@ use hyper::service::service_fn;
 use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::rt::{TokioIo, TokioTimer};
 use kuri_link::{
-    Gateway, Node, PairedAs, Pairing, PeerAddr, PeerId, PeerSet, Person, Reach, RelayUrl, Relays,
-    Role, Scope,
+    Gateway, Given, Household, Member, Node, PairedAs, Pairing, PeerAddr, PeerId, PeerSet, Person,
+    Reach, RelayUrl, Relays, Role, Scope, Source,
 };
 use qrcode::render::unicode::Dense1x2;
 use qrcode::QrCode;
@@ -158,9 +184,10 @@ const USAGE: &str = "usage: kuri-link-gateway [--dir DIR] [--port PORT] [--bind 
                      [--relay URL]... [--port-mapping] [--local-discovery] \
                      [--relay-access ADDR]\n       \
                      kuri-link-gateway [--dir DIR] pair phone|browser \
-                     (--app APP[/METHOD]... | --all-apps) [--person NAME] [--role ROLE] | \
+                     (--app APP[/METHOD]... | --all-apps) [--person NAME [--adult | --owner]] \
+                     [--role ROLE] | \
                      pair service NAME (--app APP[/METHOD]... | --all-apps) | pair back-end | \
-                     status | unpair KEY";
+                     household [set NUMBER WORD...] | status | unpair KEY";
 
 #[tokio::main]
 async fn main() {
@@ -189,8 +216,19 @@ async fn run() -> Result<(), String> {
     let mut all_apps = false;
     let mut person = None;
     let mut role = None;
+    let mut member = None;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
+        // After `household`, words are taken as they are, flags first,
+        // since a name may start with `-`; each goes as one word on the
+        // control socket, so none may be empty or hold a space.
+        if command.first().is_some_and(|c| c == "household") {
+            if arg.is_empty() || arg.contains(char::is_whitespace) {
+                return Err(format!("{arg:?}: each of setup's words is one word"));
+            }
+            command.push(arg);
+            continue;
+        }
         let mut value = || args.next().ok_or(format!("{arg} needs a value"));
         match arg.as_str() {
             "--dir" => dir = Some(PathBuf::from(value()?)),
@@ -200,6 +238,11 @@ async fn run() -> Result<(), String> {
             "--person" => {
                 person = Some(Person::new(value()?).map_err(|e| format!("--person: {e}"))?)
             }
+            "--adult" | "--owner" if member.is_some() => {
+                return Err("--adult and --owner: give one, once".into())
+            }
+            "--adult" => member = Some("--adult"),
+            "--owner" => member = Some("--owner"),
             "--role" if role.is_some() => return Err("--role names one role".into()),
             "--role" => {
                 role = Some(
@@ -245,6 +288,11 @@ async fn run() -> Result<(), String> {
     }
     if person.is_some() && !matches!(words.as_slice(), ["pair", "phone" | "browser"]) {
         return Err("--person goes with pair phone or pair browser".into());
+    }
+    if member.is_some()
+        && (person.is_none() || !matches!(words.as_slice(), ["pair", "phone" | "browser"]))
+    {
+        return Err("--adult and --owner go with pair phone or pair browser, and --person".into());
     }
     if role.is_some() && !matches!(words.as_slice(), ["pair", "phone" | "browser"]) {
         return Err(
@@ -294,6 +342,10 @@ async fn run() -> Result<(), String> {
                 line.push_str(" --role ");
                 line.push_str(role.as_str());
             }
+            if let Some(member) = member {
+                line.push(' ');
+                line.push_str(member);
+            }
             let ticket = ask(&dir, &line).await?;
             let ticket = ticket.trim();
             // One line, so a script or a test can read it.
@@ -313,7 +365,7 @@ async fn run() -> Result<(), String> {
             );
             Ok(())
         }
-        ["status"] | ["unpair", _] => {
+        ["status"] | ["unpair", _] | ["household"] | ["household", "set", _, ..] => {
             print!("{}", ask(&dir, &command.join(" ")).await?);
             Ok(())
         }
@@ -343,7 +395,12 @@ async fn serve(dir: &Path, options: Options) -> Result<(), String> {
     private(dir)?;
     let key = kuri_link::load_or_create_key(&dir.join("key")).map_err(|e| at("key", e))?;
     let port = keep_port(&dir.join("port"), options.port).map_err(|e| at("port", e))?;
-    let phones = Pairing::new(PeerSet::open(dir.join("phones")).map_err(|e| at("phones", e))?);
+    let household = Household::open(dir.join("household")).map_err(|e| at("household", e))?;
+    let phones = Pairing::new(
+        PeerSet::open(dir.join("phones"))
+            .map_err(|e| at("phones", e))?
+            .with_household(household),
+    );
     let back_ends = PeerSet::open(dir.join("back-ends")).map_err(|e| at("back-ends", e))?;
     let gateway = Gateway::open(back_ends, dir.join("apps")).map_err(|e| at("apps", e))?;
     let control = listen(dir)?;
@@ -414,6 +471,9 @@ async fn serve(dir: &Path, options: Options) -> Result<(), String> {
             "the relay's access checks are answered at {addr}: it may carry the gateway \
              and the devices paired with it"
         );
+    }
+    if home.household().held() {
+        eprintln!("no device is served until setup brings the household up to date");
     }
     eprintln!("kuri-link-gateway pair phone|back-end issues a ticket");
     logging();
@@ -550,7 +610,8 @@ impl Home {
         let words: Vec<&str> = line.split_whitespace().collect();
         match words.as_slice() {
             ["pair", device @ ("phone" | "browser"), rest @ ..] => {
-                let (scope, paired) = grant_of(rest, None)?;
+                let (scope, paired, member) = grant_of(rest, None)?;
+                self.household_for(&paired, member)?;
                 tracing::info!(%scope, ?paired, "issued a ticket for a {device}");
                 let ticket = if *device == "phone" {
                     self.phones.issue_as(self.addr(), TICKET_TTL, scope, paired)
@@ -564,7 +625,7 @@ impl Home {
                 let name = Person::new(*name).map_err(|_| {
                     format!("{name:?} is not a service's name: 1 to 64 bytes of a-z, 0-9 and -")
                 })?;
-                let (scope, paired) = grant_of(rest, Some(name))?;
+                let (scope, paired, _) = grant_of(rest, Some(name))?;
                 tracing::info!(%scope, ?paired, "issued a ticket for a service's client");
                 let ticket = self.phones.issue_as(self.addr(), TICKET_TTL, scope, paired);
                 Ok(format!("{ticket}\n"))
@@ -575,6 +636,17 @@ impl Home {
                 Ok(format!("{ticket}\n"))
             }
             ["status"] => Ok(self.status()),
+            ["household", "set", number, words @ ..] => {
+                let number: u64 = number
+                    .parse()
+                    .map_err(|_| format!("{number:?} is not a number"))?;
+                let given =
+                    Given::from_words(number, words.iter().copied()).map_err(|e| e.to_string())?;
+                let changed = self.household().set(given).map_err(|e| e.to_string())?;
+                tracing::info!(number, changed, "setup brought the household up to date");
+                Ok(format!("household {number}\n"))
+            }
+            ["household"] => Ok(self.household_text()),
             ["unpair", key] => {
                 let key: PeerId = key.parse().map_err(|e| format!("{key}: {e}"))?;
                 let unpaired = |set: &PeerSet| set.remove(&key).map_err(|e| e.to_string());
@@ -590,6 +662,67 @@ impl Home {
             }
             _ => Err(format!("unknown command {line:?}")),
         }
+    }
+
+    fn household(&self) -> &Household {
+        self.phones
+            .peers()
+            .household()
+            .expect("the gateway's phones have a household")
+    }
+
+    /// Before a ticket for a person's device is issued: a name removed from
+    /// the household is refused; `--adult` or `--owner` says it by hand,
+    /// which is refused once setup gives the household; and a person a copy
+    /// made by hand does not hold yet is added as a minor, whoever typed
+    /// the pairing having chosen them.
+    fn household_for(&self, paired: &PairedAs, member: Option<Member>) -> Result<(), String> {
+        let household = self.household();
+        let Some(person) = paired.person() else {
+            return match member {
+                Some(_) => Err("--adult and --owner go with --person".into()),
+                None => Ok(()),
+            };
+        };
+        if let Some(why) = household.refuses(person) {
+            return Err(why);
+        }
+        let by_hand = match (member, household.source()) {
+            (Some(member), _) => Some(member),
+            (None, Source::Hand) if household.member(person).is_none() => Some(Member::MINOR),
+            (None, _) => None,
+        };
+        if let Some(member) = by_hand {
+            household
+                .add_by_hand(person.clone(), member)
+                .map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
+
+    /// The household as the copy says it, `household` words included.
+    fn household_text(&self) -> String {
+        let household = self.household();
+        let members = household.members();
+        let mut out = match household.source() {
+            Source::Hand => format!("household by hand ({}):\n", members.len()),
+            Source::Setup(number) if household.held() => format!(
+                "household from setup at {number}, held until setup gives it again ({}):\n",
+                members.len()
+            ),
+            Source::Setup(number) => {
+                format!("household from setup at {number} ({}):\n", members.len())
+            }
+        };
+        for (person, member) in members {
+            let what = match (member.minor(), member.owner()) {
+                (_, true) => "an owner",
+                (true, false) => "a minor",
+                (false, false) => "an adult",
+            };
+            out.push_str(&format!("  {person}, {what}\n"));
+        }
+        out
     }
 
     /// Where a ticket says the gateway is.
@@ -621,6 +754,7 @@ impl Home {
             let state = if app.online { "served" } else { "offline" };
             out.push_str(&format!("  {} {state} by {}\n", app.name, app.owner));
         }
+        out.push_str(&self.household_text());
         let peers = self.phones.peers();
         let phones = peers.entries();
         out.push_str(&format!("phones ({}):\n", phones.len()));
@@ -650,15 +784,27 @@ impl Home {
 /// A phone or a browser is a device with the `--role` given, a preview one
 /// if none is, and `--person`'s if one is named. `service` pairs that
 /// service's client, which has no person and no role of a device's.
-fn grant_of(words: &[&str], service: Option<Person>) -> Result<(Scope, PairedAs), String> {
+fn grant_of(
+    words: &[&str],
+    service: Option<Person>,
+) -> Result<(Scope, PairedAs, Option<Member>), String> {
     let mut rules = Vec::new();
     let mut all_apps = false;
     let mut person = None;
     let mut role = None;
+    let mut member = None;
     let mut words = words.iter();
     while let Some(word) = words.next() {
         if *word == "--all-apps" {
             all_apps = true;
+            continue;
+        }
+        if matches!(*word, "--adult" | "--owner") && member.is_none() && service.is_none() {
+            member = Some(if *word == "--owner" {
+                Member::OWNER
+            } else {
+                Member::ADULT
+            });
             continue;
         }
         match (*word, words.next()) {
@@ -685,7 +831,7 @@ fn grant_of(words: &[&str], service: Option<Person>) -> Result<(Scope, PairedAs)
             person,
         },
     };
-    Ok((scope, paired))
+    Ok((scope, paired, member))
 }
 
 /// Whom the home's relay may carry: the gateway, the phones and back ends
@@ -829,23 +975,27 @@ mod grant_tests {
     #[test]
     fn a_pair_line_grants_only_what_it_names() {
         let ana = || Some(Person::new("ana").unwrap());
-        let (scope, paired) = grant_of(&["--app", "pub/get"], None).unwrap();
+        let (scope, paired, _) = grant_of(&["--app", "pub/get"], None).unwrap();
         assert_eq!(scope.to_string(), "only pub/get");
         assert_eq!(paired, PairedAs::preview());
-        let (scope, paired) = grant_of(&["--all-apps", "--person", "ana"], None).unwrap();
+        let (scope, paired, _) = grant_of(&["--all-apps", "--person", "ana"], None).unwrap();
         assert_eq!(scope.to_string(), "all apps");
         let preview = PairedAs::Device {
             role: Role::Preview,
             person: ana(),
         };
         assert_eq!(paired, preview);
-        let (_, paired) =
+        let (_, paired, member) =
             grant_of(&["--all-apps", "--person", "ana", "--role", "setup"], None).unwrap();
         let setup = PairedAs::Device {
             role: Role::Setup,
             person: ana(),
         };
         assert_eq!(paired, setup);
+        assert_eq!(member, None);
+        let (_, _, member) = grant_of(&["--all-apps", "--person", "ana", "--owner"], None).unwrap();
+        assert_eq!(member, Some(kuri_link::Member::OWNER));
+        assert!(grant_of(&["--all-apps", "--adult", "--owner"], None).is_err());
         // A line from an older program, or a hand-typed one, that names
         // nothing is refused, never taken for every app.
         assert!(grant_of(&[], None).is_err());
@@ -857,11 +1007,12 @@ mod grant_tests {
     #[test]
     fn a_service_line_pairs_the_service_and_no_one() {
         let setup = Person::new("setup").unwrap();
-        let (_, paired) = grant_of(&["--app", "dot"], Some(setup.clone())).unwrap();
+        let (_, paired, _) = grant_of(&["--app", "dot"], Some(setup.clone())).unwrap();
         assert_eq!(paired, PairedAs::Service(setup.clone()));
         for words in [
             &["--app", "dot", "--person", "ana"][..],
             &["--app", "dot", "--role", "app"][..],
+            &["--app", "dot", "--owner"][..],
             &[][..],
         ] {
             assert!(grant_of(words, Some(setup.clone())).is_err(), "{words:?}");

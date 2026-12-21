@@ -12,6 +12,7 @@ use ciborium::Value;
 use tokio::sync::watch;
 
 use crate::hooks::{AuthRequest, Authorizer, Caller, Denied, Origin};
+use crate::household::Household;
 use crate::BoxFuture;
 
 /// The keys a node admits. Cheap to clone: clones share one set, so the code
@@ -38,6 +39,9 @@ use crate::BoxFuture;
 #[derive(Clone)]
 pub struct PeerSet {
     inner: Arc<RwLock<Inner>>,
+    /// The household whose claims each device's requests carry, if the set
+    /// has one.
+    household: Option<Household>,
     /// Counts the changes, for code that must act as soon as a peer leaves,
     /// such as a gateway whose back end is unpaired.
     changes: Arc<watch::Sender<u64>>,
@@ -47,6 +51,7 @@ impl Default for PeerSet {
     fn default() -> Self {
         PeerSet {
             inner: Arc::default(),
+            household: None,
             changes: Arc::new(watch::Sender::new(0)),
         }
     }
@@ -392,6 +397,23 @@ impl PeerSet {
         })
     }
 
+    /// The same set, whose devices' requests carry `household`'s claims as
+    /// well: `household`, `minor` and `owner`, the narrowest for what it
+    /// does not hold. While the household is held, as after a start until
+    /// setup gives it again, no device is admitted at all; a service is.
+    ///
+    /// Clones made before share the peers and not the household, so attach
+    /// it before handing the set to a [`Pairing`](crate::Pairing).
+    pub fn with_household(mut self, household: Household) -> PeerSet {
+        self.household = Some(household);
+        self
+    }
+
+    /// The household the set's devices are claimed by, if it has one.
+    pub fn household(&self) -> Option<&Household> {
+        self.household.as_ref()
+    }
+
     pub fn contains(&self, peer: &PeerId) -> bool {
         self.read().peers.contains_key(peer)
     }
@@ -417,12 +439,17 @@ impl PeerSet {
             .flatten()
     }
 
-    /// Whether `peer` is admitted, to `method` of `app`.
+    /// Whether `peer` is admitted, to `method` of `app`, as the authorizer
+    /// would: no device is while the household is held.
     pub fn allows(&self, peer: &PeerId, app: &str, method: &str) -> bool {
-        self.read()
-            .peers
-            .get(peer)
-            .is_some_and(|scope| scope.allows(app, method))
+        let inner = self.read();
+        let held = self.household.as_ref().is_some_and(Household::held)
+            && !matches!(inner.holders.get(peer), Some(PairedAs::Service(_)));
+        !held
+            && inner
+                .peers
+                .get(peer)
+                .is_some_and(|scope| scope.allows(app, method))
     }
 
     /// The peers, in a stable order.
@@ -560,6 +587,11 @@ impl PeerSet {
             .then(|| inner.holders.get(&peer).cloned())
             .flatten();
         let new_holder = next(old_holder.as_ref())?;
+        if let (Some(household), Some(person)) = (&self.household, new_holder.person()) {
+            if let Some(why) = household.refuses(person) {
+                return Err(io::Error::new(io::ErrorKind::PermissionDenied, why));
+            }
+        }
         let old = inner.peers.insert(peer, scope.clone());
         if old.as_ref() == Some(&scope) && Some(&new_holder) == old_holder.as_ref() {
             inner.retry()?;
@@ -655,10 +687,26 @@ impl Authorizer for PeerSet {
                 Some(_) => Err(out_of_scope(&req)),
             }
         };
+        let verdict = verdict.and_then(|paired| {
+            let mut claims = paired.claims();
+            if let (Some(household), PairedAs::Device { person, .. }) = (&self.household, &paired) {
+                let Some(said) = household.claims(person.as_ref()) else {
+                    return Err(Denied(
+                        "the gateway serves no device until setup has brought its household \
+                         up to date"
+                            .into(),
+                    ));
+                };
+                if let Value::Map(entries) = &mut claims {
+                    entries.extend(said);
+                }
+            }
+            Ok(claims)
+        });
         Box::pin(async move {
-            verdict.map(|paired| Caller {
+            verdict.map(|claims| Caller {
                 origin: Origin::Peer(req.peer),
-                claims: paired.claims(),
+                claims,
             })
         })
     }
@@ -1149,6 +1197,133 @@ mod tests {
                 (text("role"), text("service"))
             ])
         );
+    }
+
+    #[test]
+    fn a_household_says_its_claims_and_holds_devices_but_not_services() {
+        use crate::household::{Given, Household};
+        let dir = std::env::temp_dir().join(format!("kuri-link-held-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("household");
+        let (phone, setup) = (NodeKey::generate().public(), NodeKey::generate().public());
+        let anyone = NodeKey::generate().public();
+        let people = PeerSet::new();
+        people
+            .insert_as(
+                phone,
+                Scope::all(),
+                PairedAs::Device {
+                    role: Role::App,
+                    person: Some(Person::new("bo").unwrap()),
+                },
+            )
+            .unwrap();
+        people
+            .insert_as(
+                anyone,
+                Scope::all(),
+                PairedAs::Device {
+                    role: Role::Preview,
+                    person: None,
+                },
+            )
+            .unwrap();
+        people
+            .insert_as(
+                setup,
+                Scope::all(),
+                PairedAs::Service(Person::new("setup").unwrap()),
+            )
+            .unwrap();
+        let household = Household::open(&path).unwrap();
+        household
+            .set(Given::from_words(4, ["ana=owner", "bo=minor"]).unwrap())
+            .unwrap();
+        let set = people.clone().with_household(household);
+        let text = |s: &str| Value::Text(s.into());
+        assert_eq!(
+            ask(&set, phone).claims,
+            Value::Map(vec![
+                (text("person"), text("bo")),
+                (text("role"), text("app")),
+                (text("household"), Value::Bool(true)),
+                (text("minor"), Value::Bool(true)),
+                (text("owner"), Value::Bool(false)),
+            ])
+        );
+        // A device for no one is the narrowest.
+        let Value::Map(claims) = ask(&set, anyone).claims else {
+            panic!("claims are a map")
+        };
+        assert_eq!(
+            claims[1..],
+            [
+                (text("household"), Value::Bool(false)),
+                (text("minor"), Value::Bool(true)),
+                (text("owner"), Value::Bool(false)),
+            ]
+        );
+        // A service's claims carry no household: it is no one.
+        let caller = ask(&set, setup);
+        assert_eq!(caller.service(), Some(Person::new("setup").unwrap()));
+        let Value::Map(claims) = caller.claims else {
+            panic!("claims are a map")
+        };
+        assert!(claims
+            .iter()
+            .all(|(k, _)| *k != text("household") && *k != text("minor") && *k != text("owner")));
+
+        // Started again: the copy setup gave holds every device, and no
+        // service.
+        let set = people.with_household(Household::open(&path).unwrap());
+        let req = |peer| AuthRequest {
+            peer,
+            app: "dot",
+            method: "household.state",
+            credential: None,
+        };
+        let block_on = |f| {
+            tokio::runtime::Builder::new_current_thread()
+                .build()
+                .unwrap()
+                .block_on(f)
+        };
+        assert!(block_on(set.authorize(req(phone))).is_err());
+        assert!(block_on(set.authorize(req(anyone))).is_err());
+        assert!(block_on(set.authorize(req(setup))).is_ok());
+        assert!(!set.allows(&phone, "dot", "household.state"));
+        assert!(set.allows(&setup, "dot", "household.state"));
+        // Nor is a device paired for anyone while held: setup may have
+        // removed them while the gateway was down.
+        let new = NodeKey::generate().public();
+        let ana_app = PairedAs::Device {
+            role: Role::App,
+            person: Some(Person::new("ana").unwrap()),
+        };
+        let e = set
+            .insert_as(new, Scope::all(), ana_app.clone())
+            .unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::PermissionDenied);
+        assert!(!set.contains(&new));
+        set.household()
+            .unwrap()
+            .set(Given::from_words(5, ["ana=owner", "bo=removed"]).unwrap())
+            .unwrap();
+        assert!(block_on(set.authorize(req(anyone))).is_ok());
+        // A ticket issued for bo before bo was removed pairs no one.
+        let late = NodeKey::generate().public();
+        let e = set
+            .insert_for(late, Scope::all(), Some(Person::new("bo").unwrap()))
+            .unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::PermissionDenied);
+        assert!(!set.contains(&late));
+        // Nor is bo's old device paired again, with a ticket for no one,
+        // which keeps whose a device was.
+        let e = set.insert_for(phone, Scope::all(), None).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::PermissionDenied);
+        assert!(set.allows(&phone, "dot", "household.state"));
+        set.insert_as(new, Scope::all(), ana_app).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

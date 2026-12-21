@@ -39,6 +39,7 @@
 mod addr;
 mod gateway;
 mod hooks;
+mod household;
 mod ip;
 mod local;
 mod node;
@@ -69,6 +70,7 @@ pub use gateway::{Gateway, GatewayApp, GATEWAY_APP, REGISTER_METHOD};
 pub use hooks::{
     load_or_create_key, Allowlist, AuthRequest, Authorizer, Caller, Denied, DenyAll, Origin, Waker,
 };
+pub use household::{Given, Household, HouseholdError, Member, Source};
 pub use local::register_local;
 pub use node::{
     CallError, Client, Error, Node, NodeBuilder, PathInfo, Reach, Relays, Route, ADDR_METHOD,

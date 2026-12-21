@@ -568,6 +568,231 @@ async fn roles_and_services_reach_the_back_end() {
     back_end.shutdown().await;
 }
 
+/// Every device's requests say who it is in the home, from a household made
+/// by hand until setup gives one; setup's copy alone says from then on, a
+/// removed name is never paired again, and after a restart no device is
+/// served until setup gives the copy again.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_household_reaches_the_back_end_and_setup_alone_says_it() {
+    let dir = Scratch::new();
+    let (gateway, _) = start(&dir.0);
+
+    assert!(command(&dir.0, &["pair", "phone", "--app", "echo", "--owner"]).is_err());
+    assert!(command(
+        &dir.0,
+        &["pair", "service", "s", "--app", "echo", "--owner"]
+    )
+    .is_err());
+    assert!(command(&dir.0, &["household", "set", "x"]).is_err());
+    assert!(
+        command(&dir.0, &["household", "set", "3", "ana=owner bo=owner"]).is_err(),
+        "each of setup's words is one word"
+    );
+    assert!(command(&dir.0, &["household", "set", "3", ""]).is_err());
+    assert!(command(&dir.0, &["household", "set"]).is_err());
+    // A word that starts with `-` reaches the gateway, a name, not a flag.
+    let e = command(&dir.0, &["household", "set", "x", "-bo=owner"]).unwrap_err();
+    assert!(!e.contains("unknown argument"), "{e}");
+
+    let back_end_ticket = ticket(&dir.0, "back-end");
+    let back_end = Node::builder()
+        .relays(Relays::None)
+        .serve(
+            "echo",
+            Methods::new().typed("home", |caller, (): ()| async move {
+                let get = |key: &str| match &caller.claims {
+                    Value::Map(entries) => entries.iter().find_map(|(k, v)| match (k, v) {
+                        (Value::Text(k), Value::Bool(b)) if k == key => Some(*b),
+                        _ => None,
+                    }),
+                    _ => None,
+                };
+                Ok((get("household"), get("minor"), get("owner")))
+            }),
+        )
+        .behind_gateway(back_end_ticket.addr.clone())
+        .bind()
+        .await
+        .unwrap();
+    back_end
+        .pair_gateway(&back_end_ticket)
+        .await
+        .expect("pairs");
+    let mut registration = back_end.registration().unwrap();
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        registration.wait_for(|r| *r == Registration::Registered),
+    )
+    .await
+    .expect("registers in time")
+    .unwrap();
+
+    type Home = (Option<bool>, Option<bool>, Option<bool>);
+    let paired = |args: &[&str]| -> Ticket {
+        command(&dir.0, args)
+            .expect("a ticket")
+            .trim()
+            .parse()
+            .unwrap()
+    };
+    let device = |args: Vec<&'static str>| {
+        let ticket = paired(&args);
+        async move {
+            let node = Node::builder().relays(Relays::None).bind().await.unwrap();
+            let at = node.pair(&ticket).await.expect("pairs");
+            (node, at)
+        }
+    };
+    async fn home_of(node: &Node, at: &kuri_link::PeerAddr) -> Result<Home, CallError> {
+        match node.connect(at.clone(), "echo").await {
+            Ok(echo) => echo.call_typed("home", &()).await,
+            Err(e) => panic!("connecting: {e}"),
+        }
+    }
+
+    // By hand: an owner, a person named and nothing more (a minor), and a
+    // device for no one.
+    let (ana, at) = device(vec![
+        "pair", "phone", "--app", "echo", "--person", "ana", "--owner",
+    ])
+    .await;
+    let (bo, _) = device(vec!["pair", "phone", "--app", "echo", "--person", "bo"]).await;
+    let (anyone, _) = device(vec!["pair", "phone", "--app", "echo"]).await;
+    let (setup, _) = device(vec!["pair", "service", "setup", "--app", "echo"]).await;
+    // An adult by hand, and a second device for ana, who stays an owner.
+    let (eve, _) = device(vec![
+        "pair", "phone", "--app", "echo", "--person", "eve", "--adult",
+    ])
+    .await;
+    let (ana2, _) = device(vec!["pair", "phone", "--app", "echo", "--person", "ana"]).await;
+    let yes = Some;
+    assert_eq!(
+        home_of(&eve, &at).await.unwrap(),
+        (yes(true), yes(false), yes(false))
+    );
+    assert_eq!(
+        home_of(&ana2, &at).await.unwrap(),
+        (yes(true), yes(false), yes(true))
+    );
+    assert_eq!(
+        home_of(&ana, &at).await.unwrap(),
+        (yes(true), yes(false), yes(true))
+    );
+    assert_eq!(
+        home_of(&bo, &at).await.unwrap(),
+        (yes(true), yes(true), yes(false))
+    );
+    assert_eq!(
+        home_of(&anyone, &at).await.unwrap(),
+        (yes(false), yes(true), yes(false))
+    );
+
+    // Setup gives the household: ana an owner, bo removed.
+    let set = ["household", "set", "3", "ana=owner", "bo=removed"];
+    assert_eq!(command(&dir.0, &set).unwrap(), "household 3\n");
+    assert_eq!(
+        home_of(&bo, &at).await.unwrap(),
+        (yes(false), yes(true), yes(false))
+    );
+    assert!(command(
+        &dir.0,
+        &["pair", "phone", "--app", "echo", "--person", "bo"]
+    )
+    .is_err());
+    let adult = [
+        "pair", "phone", "--app", "echo", "--person", "cy", "--adult",
+    ];
+    assert!(
+        command(&dir.0, &adult).is_err(),
+        "setup's household alone says"
+    );
+    assert!(command(&dir.0, &["household", "set", "2", "ana=owner"]).is_err());
+    let shown = command(&dir.0, &["household"]).unwrap();
+    assert!(
+        shown.contains("from setup at 3 (1):\n  ana, an owner"),
+        "{shown}"
+    );
+    // A person setup has not named may still be paired for, as the
+    // narrowest, and the household stays setup's.
+    let (cy, _) = device(vec!["pair", "phone", "--app", "echo", "--person", "cy"]).await;
+    assert_eq!(
+        home_of(&cy, &at).await.unwrap(),
+        (yes(false), yes(true), yes(false))
+    );
+    assert!(command(&dir.0, &["household"]).unwrap().contains("(1):"));
+    // A ticket issued for dan before setup removed dan pairs no one.
+    let late = paired(&["pair", "phone", "--app", "echo", "--person", "dan"]);
+    let set = [
+        "household",
+        "set",
+        "4",
+        "ana=owner",
+        "bo=removed",
+        "dan=removed",
+    ];
+    assert_eq!(command(&dir.0, &set).unwrap(), "household 4\n");
+    let node = Node::builder().relays(Relays::None).bind().await.unwrap();
+    assert!(node.pair(&late).await.is_err(), "dan was removed");
+    node.shutdown().await;
+    // Nor can setup forget a removal.
+    assert!(command(
+        &dir.0,
+        &["household", "set", "5", "ana=owner", "dan=removed"]
+    )
+    .is_err());
+
+    // Started again: held until setup gives the household again. The
+    // gateway refuses at its door, before any back end is asked.
+    gateway.stop();
+    let (_gateway, _) = start(&dir.0);
+    let status = command(&dir.0, &["status"]).unwrap();
+    assert!(
+        status.contains("held until setup gives it again"),
+        "{status}"
+    );
+    match home_of(&ana, &at).await {
+        Err(CallError::Fault(f)) => {
+            assert_eq!(f.code, FaultCode::Denied);
+            assert!(f.message.contains("setup"), "{}", f.message);
+        }
+        other => panic!("a held gateway served a device: {other:?}"),
+    }
+    assert!(matches!(
+        home_of(&anyone, &at).await,
+        Err(CallError::Fault(f)) if f.code == FaultCode::Denied
+    ));
+    assert!(
+        command(
+            &dir.0,
+            &["pair", "phone", "--app", "echo", "--person", "ana"]
+        )
+        .is_err(),
+        "held: no device is paired for a person"
+    );
+    // Setup's own client is served while held, once the back end has
+    // registered with the new gateway: it names no one.
+    let home = loop {
+        match home_of(&setup, &at).await {
+            Ok(home) => break home,
+            Err(CallError::Fault(f)) if f.code == FaultCode::Unavailable => {
+                tokio::time::sleep(Duration::from_millis(100)).await
+            }
+            Err(e) => panic!("{e}"),
+        }
+    };
+    assert_eq!(home, (None, None, None));
+    command(&dir.0, &set).unwrap();
+    assert_eq!(
+        home_of(&ana, &at).await.unwrap(),
+        (yes(true), yes(false), yes(true))
+    );
+
+    for node in [ana, ana2, bo, anyone, setup, cy, eve] {
+        node.shutdown().await;
+    }
+    back_end.shutdown().await;
+}
+
 /// A gateway that crashed closes nothing, and the one started in its place
 /// does not know the old connections. The back end behind it finds out from
 /// the silence on its own connection, and must do so within seconds: until

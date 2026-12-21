@@ -533,6 +533,26 @@ that also name a person. So a back end served only to one service can tell
 that service from every device. In a peers file a device's role is the word
 `@role:ROLE`, and a service is `@service:NAME` alone.
 
+**A gateway can say who each person is in the home.** Attach a `Household`
+to the `PeerSet` with `with_household` before cloning it into a `Pairing`,
+and every request a person's device makes also claims `household` (whether
+the person lives there), `minor` and `owner`, each `true` or `false`. What
+the copy does not hold reads as the narrowest: not in the household, a
+minor, not an owner. So a back end that grants something only to adults or
+owners never grants it by a claim left out. Whatever sets the home up keeps
+the household and gives the copy by number, `Household::set` with a `Given`
+(on the gateway, `household set NUMBER WORD...` with words
+`NAME=minor|adult|owner` and `NAME=removed`); a number older than the copy's
+is refused, and so is a copy that no longer lists a name it once removed.
+Until it first does, the copy is made by hand as devices are paired
+(`--person NAME`, and `--adult` or `--owner`). A copy that setup gave is held
+when the gateway starts again: every device is refused, and none is paired
+for a person, until setup gives it again, while services' clients, which name
+no person, are served at once, so setup itself is never shut out. A name once
+removed is never given again: `Household::refuses` says so, and a `PeerSet`
+with the household attached refuses to pair a device for it, even on a ticket
+issued before the removal.
+
 **Pair first, then bind to the relay.** A relay that carries only paired keys
 refuses a node that connects before its key is paired, and after pairing that
 node's first call waits on its relay reconnect backoff. So a device that

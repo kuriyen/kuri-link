@@ -37,6 +37,20 @@ published, so an app with a Flutter front end depends on a tag.
   not nothing, and one paired before roles is a `preview` device. The peers
   file gains `@role:ROLE` and `@service:NAME`; a node from before this
   release refuses a file that has them rather than read them as persons.
+- **A gateway can say who each person is in the home.** A `Household` is a
+  gateway's copy of its home's household: each person a minor, an adult or
+  an owner, and the names removed since. Attached to a `PeerSet` with
+  `with_household`, it puts `household`, `minor` and `owner` in the claims
+  of every request a person's device makes; what the copy does not hold
+  reads as the narrowest (not in the household, a minor, not an owner).
+  Whatever sets the home up brings the copy up to date by number
+  (`Household::set`, the gateway's `household set NUMBER WORD...`); until
+  it first does, the copy is made by hand as devices are paired, with
+  `--person NAME` and `--adult` or `--owner`. A copy setup gave is held when
+  the gateway starts again: no device is served, and none is paired for a
+  person, until setup has given it again, while services' clients are served
+  at once. A removed name is never given again, nor dropped from a later
+  copy, and a ticket issued for it before the removal pairs no one.
 - **Breaking, gateway program:** `pair phone` and `pair browser` name what
   the device may use, with `--app APP[/METHOD]` or with `--all-apps` for
   every app behind the gateway. Leaving both out, which used to grant every
