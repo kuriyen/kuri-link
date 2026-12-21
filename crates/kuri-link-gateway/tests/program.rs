@@ -312,7 +312,10 @@ async fn a_phone_paired_with_app_may_use_only_what_it_names() {
 
     let status = command(&dir.0, &["status"]).unwrap();
     assert!(
-        status.contains(&format!("{} may use only echo/read", phone.id())),
+        status.contains(&format!(
+            "{} no one's preview, may use only echo/read",
+            phone.id()
+        )),
         "{status}"
     );
 
@@ -328,11 +331,14 @@ async fn a_phone_paired_with_app_may_use_only_what_it_names() {
     let (_gateway, _) = start(&dir.0);
     let status = command(&dir.0, &["status"]).unwrap();
     assert!(
-        status.contains(&format!("{} may use only echo/read", phone.id())),
+        status.contains(&format!(
+            "{} no one's preview, may use only echo/read",
+            phone.id()
+        )),
         "{status}"
     );
     assert!(
-        status.contains(&format!("{} may use all apps", wide.id())),
+        status.contains(&format!("{} no one's preview, may use all apps", wide.id())),
         "{status}"
     );
 
@@ -406,8 +412,8 @@ async fn a_phone_paired_with_person_is_theirs_to_the_back_end() {
     let whose: Option<String> = echo.call_typed("whose", &()).await.unwrap();
     assert_eq!(whose.as_deref(), Some("bo"));
 
-    let line = format!("{} ana's, may use only echo", phone.id());
-    let his_line = format!("{} bo's, may use all apps", browser.id());
+    let line = format!("{} ana's preview, may use only echo", phone.id());
+    let his_line = format!("{} bo's preview, may use all apps", browser.id());
     let status = command(&dir.0, &["status"]).unwrap();
     assert!(
         status.contains(&line) && status.contains(&his_line),
@@ -419,6 +425,145 @@ async fn a_phone_paired_with_person_is_theirs_to_the_back_end() {
     assert!(status.contains(&line), "{status}");
 
     phone.shutdown().await;
+    browser.shutdown().await;
+    back_end.shutdown().await;
+}
+
+/// A phone paired with `--role` says its role to the back end, a service's
+/// client paired with `pair service` says the service, and each stays what
+/// it was paired as across a restart.
+#[tokio::test(flavor = "multi_thread")]
+async fn roles_and_services_reach_the_back_end() {
+    let dir = Scratch::new();
+    let (gateway, _) = start(&dir.0);
+
+    let refused: [&[&str]; 7] = [
+        &["pair", "phone", "--app", "echo", "--role", "owner"],
+        &["pair", "phone", "--app", "echo", "--role", "service"],
+        &[
+            "pair", "phone", "--app", "echo", "--role", "app", "--role", "page",
+        ],
+        &["pair", "back-end", "--role", "app"],
+        &["pair", "service", "Setup", "--app", "echo"],
+        &["pair", "service", "setup"],
+        &[
+            "pair", "service", "setup", "--app", "echo", "--person", "ana",
+        ],
+    ];
+    for args in refused {
+        assert!(command(&dir.0, args).is_err(), "{args:?}");
+    }
+    assert!(command(
+        &dir.0,
+        &["pair", "service", "setup", "--app", "echo", "--role", "app"]
+    )
+    .is_err());
+
+    let back_end_ticket = ticket(&dir.0, "back-end");
+    let back_end = Node::builder()
+        .relays(Relays::None)
+        .serve(
+            "echo",
+            Methods::new().typed("what", |caller, (): ()| async move {
+                Ok((
+                    caller.person().map(|p| p.to_string()),
+                    caller.role().map(|r| r.to_string()),
+                    caller.service().map(|s| s.to_string()),
+                ))
+            }),
+        )
+        .behind_gateway(back_end_ticket.addr.clone())
+        .bind()
+        .await
+        .unwrap();
+    back_end
+        .pair_gateway(&back_end_ticket)
+        .await
+        .expect("pairs");
+    let mut registration = back_end.registration().unwrap();
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        registration.wait_for(|r| *r == Registration::Registered),
+    )
+    .await
+    .expect("registers in time")
+    .unwrap();
+
+    type What = (Option<String>, Option<String>, Option<String>);
+    let some = |s: &str| Some(s.to_owned());
+    let paired = |args: &[&str]| -> Ticket {
+        command(&dir.0, args)
+            .expect("a ticket")
+            .trim()
+            .parse()
+            .unwrap()
+    };
+
+    let hers = paired(&[
+        "pair", "phone", "--app", "echo", "--person", "ana", "--role", "app",
+    ]);
+    let phone = Node::builder().relays(Relays::None).bind().await.unwrap();
+    let gateway_addr = phone.pair(&hers).await.expect("the phone pairs");
+    let echo = phone.connect(gateway_addr.clone(), "echo").await.unwrap();
+    let what: What = echo.call_typed("what", &()).await.unwrap();
+    assert_eq!(what, (some("ana"), some("app"), None));
+
+    let setup_ticket = paired(&["pair", "service", "setup", "--app", "echo"]);
+    let setup = Node::builder().relays(Relays::None).bind().await.unwrap();
+    setup
+        .pair(&setup_ticket)
+        .await
+        .expect("setup's client pairs");
+    let echo = setup.connect(gateway_addr.clone(), "echo").await.unwrap();
+    let what: What = echo.call_typed("what", &()).await.unwrap();
+    assert_eq!(what, (None, None, some("setup")));
+
+    // Her phone, offered another role, keeps its own.
+    let page = paired(&[
+        "pair", "phone", "--app", "echo", "--person", "ana", "--role", "page",
+    ]);
+    phone
+        .pair(&page)
+        .await
+        .expect_err("a device's role never changes");
+
+    // A browser's ticket carries its role through the temporary key, and
+    // refuses another role the same way.
+    let setup_page = paired(&[
+        "pair", "browser", "--app", "echo", "--person", "ana", "--role", "setup",
+    ]);
+    let browser = Node::builder().relays(Relays::None).bind().await.unwrap();
+    browser
+        .pair(&setup_page)
+        .await
+        .expect("the setup page pairs");
+    let echo = browser.connect(gateway_addr.clone(), "echo").await.unwrap();
+    let what: What = echo.call_typed("what", &()).await.unwrap();
+    assert_eq!(what, (some("ana"), some("setup"), None));
+    let as_page = paired(&[
+        "pair", "browser", "--app", "echo", "--person", "ana", "--role", "page",
+    ]);
+    browser
+        .pair(&as_page)
+        .await
+        .expect_err("a page's role never changes either");
+    let what: What = echo.call_typed("what", &()).await.unwrap();
+    assert_eq!(what, (some("ana"), some("setup"), None));
+
+    let lines = [
+        format!("{} ana's app, may use only echo", phone.id()),
+        format!("{} the service setup, may use only echo", setup.id()),
+        format!("{} ana's setup, may use only echo", browser.id()),
+    ];
+    let status = command(&dir.0, &["status"]).unwrap();
+    assert!(lines.iter().all(|l| status.contains(l)), "{status}");
+    gateway.stop();
+    let (_gateway, _) = start(&dir.0);
+    let status = command(&dir.0, &["status"]).unwrap();
+    assert!(lines.iter().all(|l| status.contains(l)), "{status}");
+
+    phone.shutdown().await;
+    setup.shutdown().await;
     browser.shutdown().await;
     back_end.shutdown().await;
 }

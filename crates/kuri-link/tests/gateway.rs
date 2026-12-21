@@ -7,8 +7,8 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use kuri_link::{
-    Allowlist, CallError, FaultCode, Gateway, Methods, Node, NodeKey, PairError, Pairing, PeerAddr,
-    PeerSet, Person, Registration, RelayUrl, Relays, Scope, Value, GATEWAY_APP,
+    Allowlist, CallError, FaultCode, Gateway, Methods, Node, NodeKey, PairError, PairedAs, Pairing,
+    PeerAddr, PeerSet, Person, Registration, RelayUrl, Relays, Role, Scope, Value, GATEWAY_APP,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -34,6 +34,12 @@ fn echo(name: &'static str) -> Methods {
         })
         .typed("whose", |caller, (): ()| async move {
             Ok(caller.person().map(|p| p.to_string()))
+        })
+        .typed("what", |caller, (): ()| async move {
+            Ok((
+                caller.role().map(|r| r.to_string()),
+                caller.service().map(|s| s.to_string()),
+            ))
         })
         .duplex("upper", |_caller, _args, mut io| async move {
             let fail = |e: std::io::Error| kuri_link::AppError::Failed(e.to_string());
@@ -227,6 +233,94 @@ async fn a_back_end_hears_whose_phone_is_calling_from_the_gateway() {
     assert_eq!(whose(&anyones, &home).await, None);
 
     hers.shutdown().await;
+    anyones.shutdown().await;
+    library.shutdown().await;
+    home.shutdown().await;
+}
+
+/// The role the back end behind `gateway` hears `phone` has, and the
+/// service it is if it is one.
+async fn what(phone: &Node, gateway: &Node) -> (Option<String>, Option<String>) {
+    let client = phone.connect(gateway.bound_addr(), APP).await.unwrap();
+    client.call_typed("what", &()).await.unwrap()
+}
+
+/// A device paired with a role says it on every request, a service's client
+/// says the service's name, and neither ever becomes the other.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_back_end_hears_each_devices_role_and_each_services_name() {
+    let phones = Pairing::new(PeerSet::new());
+    let gateway = Gateway::new(PeerSet::new());
+    let home = gateway_node(&gateway, &phones, NodeKey::generate()).await;
+    let library = paired_back_end(&gateway, &home, NodeKey::generate(), "library").await;
+    let ana = Person::new("ana").unwrap();
+    let as_device = |role| PairedAs::Device {
+        role,
+        person: Some(ana.clone()),
+    };
+
+    let hers = phone().await;
+    let ticket = phones.issue_as(
+        home.bound_addr(),
+        MINUTE,
+        Scope::all(),
+        as_device(Role::App),
+    );
+    hers.pair(&ticket).await.expect("her phone pairs");
+    let setup = phone().await;
+    let setup_name = Person::new("setup").unwrap();
+    let ticket = phones.issue_as(
+        home.bound_addr(),
+        MINUTE,
+        Scope::only([APP]).unwrap(),
+        PairedAs::Service(setup_name.clone()),
+    );
+    setup.pair(&ticket).await.expect("setup's client pairs");
+
+    assert_eq!(what(&hers, &home).await, (Some("app".into()), None));
+    assert_eq!(whose(&hers, &home).await.as_deref(), Some("ana"));
+    assert_eq!(what(&setup, &home).await, (None, Some("setup".into())));
+    assert_eq!(whose(&setup, &home).await, None);
+
+    // Her phone redeeming a ticket for another role is refused, and the
+    // ticket is spent all the same.
+    let other_role = phones.issue_as(
+        home.bound_addr(),
+        MINUTE,
+        Scope::all(),
+        as_device(Role::Page),
+    );
+    hers.pair(&other_role)
+        .await
+        .expect_err("a device's role never changes");
+    let anyones = phone().await;
+    anyones
+        .pair(&other_role)
+        .await
+        .expect_err("a ticket pairs once, refused or not");
+    assert_eq!(
+        phones.peers().paired_as(&hers.id()),
+        Some(as_device(Role::App))
+    );
+    assert_eq!(what(&hers, &home).await, (Some("app".into()), None));
+    // Nor does a service's key become a person's device.
+    let as_phone = phones.issue_as(
+        home.bound_addr(),
+        MINUTE,
+        Scope::all(),
+        as_device(Role::App),
+    );
+    setup
+        .pair(&as_phone)
+        .await
+        .expect_err("a service stays a service");
+    assert_eq!(
+        phones.peers().paired_as(&setup.id()),
+        Some(PairedAs::Service(setup_name))
+    );
+
+    hers.shutdown().await;
+    setup.shutdown().await;
     anyones.shutdown().await;
     library.shutdown().await;
     home.shutdown().await;

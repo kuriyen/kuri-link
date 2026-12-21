@@ -29,7 +29,7 @@ use crate::gateway::GATEWAY_APP;
 use crate::hooks::{AuthRequest, Authorizer, Caller, Denied, Origin};
 use crate::node::{CallError, Error, Node, Relays};
 use crate::peers::PeerSet;
-use crate::peers::{not_paired, Person, Scope};
+use crate::peers::{not_paired, PairedAs, Person, Role, Scope};
 use crate::service::{AppError, Service};
 use crate::BoxFuture;
 
@@ -236,8 +236,19 @@ struct Outstanding {
     temporary: Option<PeerId>,
     /// What the device that redeems it may use.
     scope: Scope,
-    /// Whose the device that redeems it is, if the ticket says.
-    person: Option<Person>,
+    /// What the device that redeems it is paired as.
+    pairs: Pairs,
+}
+
+/// What a ticket pairs its device as.
+#[derive(Clone, Debug, PartialEq)]
+enum Pairs {
+    /// As tickets did before roles: a new device as a preview one, `person`'s
+    /// if named; one already paired keeps what it is, and its person unless
+    /// one is named.
+    Kept(Option<Person>),
+    /// As this, which a device already paired must already be.
+    As(PairedAs),
 }
 
 impl Outstanding {
@@ -295,7 +306,22 @@ impl Pairing {
         scope: Scope,
         person: Option<Person>,
     ) -> Ticket {
-        self.outstanding(addr, ttl.min(MAX_TTL), None, scope, person)
+        self.outstanding(addr, ttl.min(MAX_TTL), None, scope, Pairs::Kept(person))
+    }
+
+    /// As [`Pairing::issue_scoped`], for a device paired as `paired`: a
+    /// device with a role, perhaps a person's, or a service's client. A
+    /// device already paired redeems it only if it is already paired as the
+    /// same service or with the same role (see [`PeerSet::insert_as`]); the
+    /// ticket is spent either way.
+    pub fn issue_as(
+        &self,
+        addr: PeerAddr,
+        ttl: Duration,
+        scope: Scope,
+        paired: PairedAs,
+    ) -> Ticket {
+        self.outstanding(addr, ttl.min(MAX_TTL), None, scope, Pairs::As(paired))
     }
 
     /// Issues a ticket that carries a temporary key, for a device that can
@@ -325,13 +351,29 @@ impl Pairing {
         scope: Scope,
         person: Option<Person>,
     ) -> Ticket {
+        self.keyed(addr, ttl, scope, Pairs::Kept(person))
+    }
+
+    /// As [`Pairing::issue_with_key_scoped`], for a device paired as
+    /// `paired`, as [`Pairing::issue_as`] says.
+    pub fn issue_with_key_as(
+        &self,
+        addr: PeerAddr,
+        ttl: Duration,
+        scope: Scope,
+        paired: PairedAs,
+    ) -> Ticket {
+        self.keyed(addr, ttl, scope, Pairs::As(paired))
+    }
+
+    fn keyed(&self, addr: PeerAddr, ttl: Duration, scope: Scope, pairs: Pairs) -> Ticket {
         let key = NodeKey::generate();
         let mut ticket = self.outstanding(
             addr,
             ttl.min(MAX_KEYED_TTL),
             Some(key.public()),
             scope,
-            person,
+            pairs,
         );
         ticket.key = Some(key);
         ticket
@@ -343,7 +385,7 @@ impl Pairing {
         ttl: Duration,
         temporary: Option<PeerId>,
         scope: Scope,
-        person: Option<Person>,
+        pairs: Pairs,
     ) -> Ticket {
         let token = PairToken::generate();
         let now = Instant::now();
@@ -356,7 +398,7 @@ impl Pairing {
                 issuer: addr.id,
                 temporary,
                 scope,
-                person,
+                pairs,
             },
         );
         Ticket {
@@ -480,17 +522,27 @@ pub(crate) fn pair_key_message(
 /// scope the device is to have, and whose it is if the ticket says.
 fn scope_claims(ticket: &Outstanding) -> Value {
     let mut claims = vec![(Value::Text("scope".into()), scope_value(&ticket.scope))];
-    claims.extend(person_entry(ticket));
+    claims.extend(pairs_entries(ticket));
     Value::Map(claims)
 }
 
-fn person_entry(ticket: &Outstanding) -> Option<(Value, Value)> {
-    ticket.person.as_ref().map(|person| {
-        (
-            Value::Text("person".into()),
-            Value::Text(person.as_str().into()),
-        )
-    })
+/// What the ticket pairs its device as, in the door's claims: `person` for
+/// a ticket from before roles; `role`, and `person` if named, for a device;
+/// `service` for a service.
+fn pairs_entries(ticket: &Outstanding) -> Vec<(Value, Value)> {
+    let text = |s: &str| Value::Text(s.into());
+    match &ticket.pairs {
+        Pairs::Kept(person) => person
+            .iter()
+            .map(|p| (text("person"), text(p.as_str())))
+            .collect(),
+        Pairs::As(PairedAs::Device { role, person }) => person
+            .iter()
+            .map(|p| (text("person"), text(p.as_str())))
+            .chain([(text("role"), text(role.as_str()))])
+            .collect(),
+        Pairs::As(PairedAs::Service(name)) => vec![(text("service"), text(name.as_str()))],
+    }
 }
 
 /// A scope as the door hands it on: null for everything, else its rules.
@@ -507,7 +559,7 @@ fn scope_value(scope: &Scope) -> Value {
 /// claims are a map with exactly one `scope`. The door writes them from a
 /// checked scope, so anything else is a bug, and it fails the pairing rather
 /// than pairing more than meant.
-fn claimed_scope(claims: &Value) -> Result<Option<(Scope, Option<Person>)>, AppError> {
+fn claimed_scope(claims: &Value) -> Result<Option<(Scope, Pairs)>, AppError> {
     let malformed = || AppError::Failed("the ticket's scope is malformed".into());
     let entries = match claims {
         Value::Null => return Ok(None),
@@ -533,20 +585,31 @@ fn claimed_scope(claims: &Value) -> Result<Option<(Scope, Option<Person>)>, AppE
         }
         _ => return Err(malformed()),
     };
-    // At most one person, and one whose name is a person's: the door wrote
-    // it from a checked one.
-    let mut persons = entries.iter().filter_map(|(k, v)| match k {
-        Value::Text(k) if k == "person" => Some(v),
-        _ => None,
-    });
-    let person = match (persons.next(), persons.next()) {
-        (None, _) => None,
-        (Some(Value::Text(name)), None) => {
-            Some(Person::new(name.as_str()).map_err(|_| malformed())?)
+    // At most one of each, and each well formed: the door wrote them from
+    // checked ones.
+    let one = |key: &str| -> Result<Option<&str>, AppError> {
+        let mut found = entries.iter().filter_map(|(k, v)| match k {
+            Value::Text(k) if k == key => Some(v),
+            _ => None,
+        });
+        match (found.next(), found.next()) {
+            (None, _) => Ok(None),
+            (Some(Value::Text(text)), None) => Ok(Some(text.as_str())),
+            _ => Err(malformed()),
         }
-        _ => return Err(malformed()),
     };
-    Ok(Some((scope, person)))
+    let name = |text: &str| Person::new(text).map_err(|_| malformed());
+    let person = one("person")?.map(name).transpose()?;
+    let role = one("role")?
+        .map(|r| r.parse::<Role>().map_err(|_| malformed()))
+        .transpose()?;
+    let pairs = match (one("service")?, role) {
+        (Some(service), None) if person.is_none() => Pairs::As(PairedAs::Service(name(service)?)),
+        (Some(_), _) => return Err(malformed()),
+        (None, Some(role)) => Pairs::As(PairedAs::Device { role, person }),
+        (None, None) => Pairs::Kept(person),
+    };
+    Ok(Some((scope, pairs)))
 }
 
 /// What the door tells `pair-key` about the ticket its caller presented.
@@ -559,7 +622,7 @@ fn pair_key_claims(ticket: &Outstanding, token: &[u8]) -> Value {
         ),
         (Value::Text("token".into()), Value::Bytes(token.to_vec())),
     ];
-    claims.extend(person_entry(ticket));
+    claims.extend(pairs_entries(ticket));
     Value::Map(claims)
 }
 
@@ -633,7 +696,7 @@ impl Service for PairService {
                 PAIR_KEY_METHOD => PairService::proven_key(&caller, &args)?,
                 _ => return Err(AppError::NoSuchMethod(method)),
             };
-            let Some((scope, person)) = claimed_scope(&caller.claims)? else {
+            let Some((scope, pairs)) = claimed_scope(&caller.claims)? else {
                 // Already paired, presenting no ticket: nothing to store, and
                 // nothing is ever added this way, so a device unpaired a
                 // moment ago is not brought back.
@@ -645,10 +708,13 @@ impl Service for PairService {
             };
             // The set may write a file and sync it; keep that off the runtime.
             let peers = self.peers.clone();
-            let stored = crate::rt::spawn_blocking(move || peers.insert_for(peer, scope, person))
-                .await
-                .map_err(|e| e.to_string())
-                .and_then(|inserted| inserted.map_err(|e| e.to_string()));
+            let stored = crate::rt::spawn_blocking(move || match pairs {
+                Pairs::Kept(person) => peers.insert_for(peer, scope, person),
+                Pairs::As(paired) => peers.insert_as(peer, scope, paired),
+            })
+            .await
+            .map_err(|e| e.to_string())
+            .and_then(|inserted| inserted.map_err(|e| e.to_string()));
             match stored {
                 Ok(_) => Ok(Value::Null),
                 Err(e) => Err(AppError::Failed(format!("storing the pairing: {e}"))),
@@ -768,7 +834,7 @@ mod tests {
         let one = Value::Map(vec![(text("scope"), Value::Array(vec![text("pub/get")]))]);
         assert_eq!(
             claimed_scope(&one).unwrap(),
-            Some((Scope::only(["pub/get"]).unwrap(), None))
+            Some((Scope::only(["pub/get"]).unwrap(), Pairs::Kept(None)))
         );
         let theirs = Value::Map(vec![
             (text("scope"), Value::Null),
@@ -776,8 +842,50 @@ mod tests {
         ]);
         assert_eq!(
             claimed_scope(&theirs).unwrap(),
-            Some((Scope::all(), Some(Person::new("ana").unwrap())))
+            Some((Scope::all(), Pairs::Kept(Some(Person::new("ana").unwrap()))))
         );
+        let device = Value::Map(vec![
+            (text("scope"), Value::Null),
+            (text("person"), text("ana")),
+            (text("role"), text("setup")),
+        ]);
+        assert_eq!(
+            claimed_scope(&device).unwrap(),
+            Some((
+                Scope::all(),
+                Pairs::As(PairedAs::Device {
+                    role: Role::Setup,
+                    person: Some(Person::new("ana").unwrap())
+                })
+            ))
+        );
+        let service = Value::Map(vec![
+            (text("scope"), Value::Null),
+            (text("service"), text("setup")),
+        ]);
+        assert_eq!(
+            claimed_scope(&service).unwrap(),
+            Some((
+                Scope::all(),
+                Pairs::As(PairedAs::Service(Person::new("setup").unwrap()))
+            ))
+        );
+        for bad in [
+            vec![(text("role"), text("service"))],
+            vec![(text("role"), text("app")), (text("role"), text("app"))],
+            vec![
+                (text("service"), text("setup")),
+                (text("role"), text("app")),
+            ],
+            vec![
+                (text("service"), text("setup")),
+                (text("person"), text("ana")),
+            ],
+            vec![(text("service"), text("Setup"))],
+        ] {
+            let claims = Value::Map([vec![(text("scope"), Value::Null)], bad].concat());
+            assert!(claimed_scope(&claims).is_err(), "{claims:?}");
+        }
         let none = Value::Map(vec![(text("issuer"), Value::Bytes(vec![0; 32]))]);
         let twice = Value::Map(vec![
             (text("scope"), Value::Null),
@@ -954,7 +1062,8 @@ mod tests {
             futures_lite_block_on(pairing.authorize(req)).unwrap()
         };
         assert_eq!(ask(hers).person(), Some(ana));
-        assert_eq!(ask(other).claims, Value::Null);
+        assert_eq!(ask(other).person(), None);
+        assert_eq!(ask(other).role(), Some(Role::Preview));
     }
 
     /// A device paired for one method of an app still reaches that app's

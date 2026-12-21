@@ -7,7 +7,7 @@ use std::path::Path;
 use crate::addr::{NodeKey, PeerAddr, PeerId};
 use ciborium::Value;
 
-use crate::peers::Person;
+use crate::peers::{Person, Role};
 use crate::BoxFuture;
 
 /// Loads a node's secret key from `path`, creating one if the file does not
@@ -96,17 +96,52 @@ impl Caller {
     /// for. Only claims from a trusted authorizer say anything; never read a
     /// person from a request's own arguments.
     pub fn person(&self) -> Option<Person> {
+        self.text("person").and_then(|name| Person::new(name).ok())
+    }
+
+    /// The calling device's role, as the claims say: `{"role": ROLE}`,
+    /// which a [`PeerSet`](crate::PeerSet) gives every device it keeps.
+    /// `None` when the claims say none, or one that is not a device's, such
+    /// as a service's: read that as the narrowest, never as any role.
+    pub fn role(&self) -> Option<Role> {
+        self.text("role").and_then(|role| role.parse().ok())
+    }
+
+    /// The service whose client pairing is calling, as the claims say:
+    /// `{"service": NAME, "role": "service"}` with no person, which a
+    /// [`PeerSet`](crate::PeerSet) gives a key paired as a service. `None`
+    /// for anything else, claims that name a person as well included.
+    pub fn service(&self) -> Option<Person> {
+        let name = self.text("service")?;
+        (self.text("role") == Some("service") && !self.has("person"))
+            .then(|| Person::new(name).ok())
+            .flatten()
+    }
+
+    /// The text the claims hold under `key`, if they hold exactly one entry
+    /// for it and it is text.
+    fn text(&self, key: &str) -> Option<&str> {
         let Value::Map(entries) = &self.claims else {
             return None;
         };
         let mut named = entries.iter().filter_map(|(k, v)| match (k, v) {
-            (Value::Text(k), v) if k == "person" => Some(v),
+            (Value::Text(k), v) if k == key => Some(v),
             _ => None,
         });
         match (named.next(), named.next()) {
-            (Some(Value::Text(name)), None) => Person::new(name.as_str()).ok(),
+            (Some(Value::Text(text)), None) => Some(text.as_str()),
             _ => None,
         }
+    }
+
+    /// Whether the claims hold any entry under `key`.
+    fn has(&self, key: &str) -> bool {
+        let Value::Map(entries) = &self.claims else {
+            return false;
+        };
+        entries
+            .iter()
+            .any(|(k, _)| matches!(k, Value::Text(k) if k == key))
     }
 }
 

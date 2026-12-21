@@ -514,6 +514,25 @@ again to another, since back ends keep things under it. A device paired again
 without a person stays whose it was. In a peers file the person is the word
 `@NAME` on the key's line; no app's name starts with `@`.
 
+**A device is paired with a role.** Issue its ticket with
+`Pairing::issue_as` or `issue_with_key_as` and a `PairedAs::Device`, or on
+the gateway with `--role ROLE`: `app`, the native app on a person's phone or
+computer; `setup`, a home's setup page; `page`, an app's web page; or
+`preview`, a preview page, the narrowest and what a device paired without a
+role is. Every request then claims `{"role": ROLE}` beside its person, and a
+back end reads it with `caller.role()`. What each role may use is the back
+end's to say. A device's role never changes: a ticket for another role is
+refused, and spent; unpair the device and pair it anew.
+
+**A service's own client is paired as the service.** A back end that calls
+other back ends through the gateway pairs a client key with a ticket from
+`PairedAs::Service(NAME)`, or the gateway's `pair service NAME`. Its
+requests claim `{"service": NAME, "role": "service"}` and never a person, and
+a back end reads it with `caller.service()`, which is `None` for any claims
+that also name a person. So a back end served only to one service can tell
+that service from every device. In a peers file a device's role is the word
+`@role:ROLE`, and a service is `@service:NAME` alone.
+
 **Pair first, then bind to the relay.** A relay that carries only paired keys
 refuses a node that connects before its key is paired, and after pairing that
 node's first call waits on its relay reconnect backoff. So a device that

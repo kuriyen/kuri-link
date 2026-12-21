@@ -77,7 +77,10 @@ pub use node::{
 pub use pairing::{
     PairError, PairToken, Pairing, Ticket, TicketError, PAIR_APP, PAIR_KEY_METHOD, PAIR_METHOD,
 };
-pub use peers::{PeerSet, Person, PersonError, Scope, ScopeError, MAX_PERSON, PERSON_MARK};
+pub use peers::{
+    PairedAs, PeerSet, Person, PersonError, Role, RoleError, Scope, ScopeError, MAX_PERSON,
+    PERSON_MARK, ROLES,
+};
 pub use service::{from_value, to_value, AppError, Duplex, Methods, OpenHandler, Service};
 pub use uplink::Registration;
 pub use wire::{Fault, FaultCode, WireError, DEFAULT_MAX_FRAME, WIRE_VERSION};

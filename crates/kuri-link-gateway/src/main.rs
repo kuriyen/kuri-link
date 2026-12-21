@@ -4,7 +4,8 @@
 //! ```text
 //! kuri-link-gateway [--dir DIR] [--port PORT] [--bind ADDR] [--relay URL]...
 //!                   [--port-mapping] [--local-discovery] [--relay-access ADDR]
-//! kuri-link-gateway [--dir DIR] pair phone|browser (--app APP[/METHOD]]... | --all-apps) [--person NAME]
+//! kuri-link-gateway [--dir DIR] pair phone|browser (--app APP[/METHOD]]... | --all-apps) [--person NAME] [--role ROLE]
+//! kuri-link-gateway [--dir DIR] pair service NAME (--app APP[/METHOD]]... | --all-apps)
 //! kuri-link-gateway [--dir DIR] pair back-end
 //! kuri-link-gateway [--dir DIR] status
 //! kuri-link-gateway [--dir DIR] unpair KEY
@@ -82,6 +83,28 @@
 //! whose it was. In the phones file a person is the word `@NAME` on the
 //! key's line.
 //!
+//! `--role ROLE` says what the device is for: `app`, the native app on a
+//! person's phone or computer; `setup`, a home's setup page; `page`, an
+//! app's web page; or `preview`, a preview page. The gateway says the role
+//! in the claims of every request the device makes, as `{"role": ROLE}`,
+//! beside its person if it has one, and each back end decides what the role
+//! may use; the gateway knows only names. A device paired without `--role`
+//! is a `preview` one, the narrowest, and so is one paired before roles. A
+//! device's role never changes: a device already paired that redeems a
+//! ticket for another role is refused, and the ticket is spent. Unpair it,
+//! and pair it again, to give it another. In the phones file the role is
+//! the word `@role:ROLE`.
+//!
+//! `pair service NAME` asks for a ticket that pairs a back end's own client:
+//! the key a service calls other services with, as a phone would, through
+//! the gateway. Its requests claim `{"service": NAME, "role": "service"}`,
+//! and never a person, so a back end that serves only one service, such as
+//! a home's accounts served only to its setup, can tell it from every
+//! device. NAME follows a person's rule. It takes `--app` or `--all-apps` as
+//! a phone does, and neither `--person` nor `--role`. A key paired as a
+//! service stays that service's. In the phones file it is the word
+//! `@service:NAME`, and such a client is listed among the phones.
+//!
 //! `status` lists the apps that back ends registered and whether each is
 //! served now, then the paired phones, each with what it may use and whose
 //! it is, and back
@@ -104,7 +127,8 @@ use hyper::service::service_fn;
 use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::rt::{TokioIo, TokioTimer};
 use kuri_link::{
-    Gateway, Node, Pairing, PeerAddr, PeerId, PeerSet, Person, Reach, RelayUrl, Relays, Scope,
+    Gateway, Node, PairedAs, Pairing, PeerAddr, PeerId, PeerSet, Person, Reach, RelayUrl, Relays,
+    Role, Scope,
 };
 use qrcode::render::unicode::Dense1x2;
 use qrcode::QrCode;
@@ -134,7 +158,8 @@ const USAGE: &str = "usage: kuri-link-gateway [--dir DIR] [--port PORT] [--bind 
                      [--relay URL]... [--port-mapping] [--local-discovery] \
                      [--relay-access ADDR]\n       \
                      kuri-link-gateway [--dir DIR] pair phone|browser \
-                     (--app APP[/METHOD]... | --all-apps) [--person NAME] | pair back-end | \
+                     (--app APP[/METHOD]... | --all-apps) [--person NAME] [--role ROLE] | \
+                     pair service NAME (--app APP[/METHOD]... | --all-apps) | pair back-end | \
                      status | unpair KEY";
 
 #[tokio::main]
@@ -163,6 +188,7 @@ async fn run() -> Result<(), String> {
     let mut scope = Vec::new();
     let mut all_apps = false;
     let mut person = None;
+    let mut role = None;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         let mut value = || args.next().ok_or(format!("{arg} needs a value"));
@@ -173,6 +199,14 @@ async fn run() -> Result<(), String> {
             "--person" if person.is_some() => return Err("--person names one person".into()),
             "--person" => {
                 person = Some(Person::new(value()?).map_err(|e| format!("--person: {e}"))?)
+            }
+            "--role" if role.is_some() => return Err("--role names one role".into()),
+            "--role" => {
+                role = Some(
+                    value()?
+                        .parse::<Role>()
+                        .map_err(|e| format!("--role: {e}"))?,
+                )
             }
             "--port" => options.port = Some(value()?.parse().map_err(|e| format!("--port: {e}"))?),
             "--bind" => options.bind = Some(value()?.parse().map_err(|e| format!("--bind: {e}"))?),
@@ -207,14 +241,24 @@ async fn run() -> Result<(), String> {
     };
     let words: Vec<&str> = command.iter().map(String::as_str).collect();
     if (!scope.is_empty() || all_apps) && words.first() != Some(&"pair") {
-        return Err("--app and --all-apps go with pair phone or pair browser".into());
+        return Err("--app and --all-apps go with pair phone, pair browser or pair service".into());
     }
     if person.is_some() && !matches!(words.as_slice(), ["pair", "phone" | "browser"]) {
         return Err("--person goes with pair phone or pair browser".into());
     }
+    if role.is_some() && !matches!(words.as_slice(), ["pair", "phone" | "browser"]) {
+        return Err(
+            "--role goes with pair phone or pair browser; a service's role is its own".into(),
+        );
+    }
+    if let ["pair", "service", name] = words.as_slice() {
+        Person::new(*name).map_err(|_| {
+            format!("{name:?} is not a service's name: 1 to 64 bytes of a-z, 0-9 and -")
+        })?;
+    }
     match words.as_slice() {
         [] => serve(&dir, options).await,
-        ["pair", "phone" | "browser" | "back-end"] => {
+        ["pair", "phone" | "browser" | "back-end"] | ["pair", "service", _] => {
             if words[1] == "back-end" && (!scope.is_empty() || all_apps) {
                 return Err("--app is for a phone or a browser; a back end serves apps".into());
             }
@@ -246,6 +290,10 @@ async fn run() -> Result<(), String> {
                 line.push_str(" --person ");
                 line.push_str(person.as_str());
             }
+            if let Some(role) = role {
+                line.push_str(" --role ");
+                line.push_str(role.as_str());
+            }
             let ticket = ask(&dir, &line).await?;
             let ticket = ticket.trim();
             // One line, so a script or a test can read it.
@@ -258,6 +306,7 @@ async fn run() -> Result<(), String> {
                 match words[1] {
                     "phone" => "phone",
                     "browser" => "browser",
+                    "service" => "service's client",
                     _ => "back end",
                 },
                 TICKET_TTL.as_secs() / 60,
@@ -501,15 +550,23 @@ impl Home {
         let words: Vec<&str> = line.split_whitespace().collect();
         match words.as_slice() {
             ["pair", device @ ("phone" | "browser"), rest @ ..] => {
-                let (scope, person) = grant_of(rest)?;
-                tracing::info!(%scope, person = ?person.as_ref().map(Person::as_str), "issued a ticket for a {device}");
+                let (scope, paired) = grant_of(rest, None)?;
+                tracing::info!(%scope, ?paired, "issued a ticket for a {device}");
                 let ticket = if *device == "phone" {
-                    self.phones
-                        .issue_for(self.addr(), TICKET_TTL, scope, person)
+                    self.phones.issue_as(self.addr(), TICKET_TTL, scope, paired)
                 } else {
                     self.phones
-                        .issue_with_key_for(self.addr(), TICKET_TTL, scope, person)
+                        .issue_with_key_as(self.addr(), TICKET_TTL, scope, paired)
                 };
+                Ok(format!("{ticket}\n"))
+            }
+            ["pair", "service", name, rest @ ..] => {
+                let name = Person::new(*name).map_err(|_| {
+                    format!("{name:?} is not a service's name: 1 to 64 bytes of a-z, 0-9 and -")
+                })?;
+                let (scope, paired) = grant_of(rest, Some(name))?;
+                tracing::info!(%scope, ?paired, "issued a ticket for a service's client");
+                let ticket = self.phones.issue_as(self.addr(), TICKET_TTL, scope, paired);
                 Ok(format!("{ticket}\n"))
             }
             ["pair", "back-end"] => {
@@ -568,10 +625,16 @@ impl Home {
         let phones = peers.entries();
         out.push_str(&format!("phones ({}):\n", phones.len()));
         for (peer, scope) in phones {
-            match peers.person(&peer) {
-                Some(person) => out.push_str(&format!("  {peer} {person}'s, may use {scope}\n")),
-                None => out.push_str(&format!("  {peer} may use {scope}\n")),
-            }
+            let what = match peers.paired_as(&peer) {
+                Some(PairedAs::Device {
+                    role,
+                    person: Some(person),
+                }) => format!("{person}'s {role}"),
+                Some(PairedAs::Device { role, person: None }) => format!("no one's {role}"),
+                Some(PairedAs::Service(name)) => format!("the service {name}"),
+                None => continue,
+            };
+            out.push_str(&format!("  {peer} {what}, may use {scope}\n"));
         }
         let back_ends = self.gateway.pairing().peers().peers();
         out.push_str(&format!("back ends ({}):\n", back_ends.len()));
@@ -583,11 +646,15 @@ impl Home {
 }
 
 /// What a `pair` line gives the device: its scope, named by `--app` words
-/// or by `--all-apps`, never by leaving them out; and whose it is.
-fn grant_of(words: &[&str]) -> Result<(Scope, Option<Person>), String> {
+/// or by `--all-apps`, never by leaving them out; and what it is paired as.
+/// A phone or a browser is a device with the `--role` given, a preview one
+/// if none is, and `--person`'s if one is named. `service` pairs that
+/// service's client, which has no person and no role of a device's.
+fn grant_of(words: &[&str], service: Option<Person>) -> Result<(Scope, PairedAs), String> {
     let mut rules = Vec::new();
     let mut all_apps = false;
     let mut person = None;
+    let mut role = None;
     let mut words = words.iter();
     while let Some(word) = words.next() {
         if *word == "--all-apps" {
@@ -596,18 +663,29 @@ fn grant_of(words: &[&str]) -> Result<(Scope, Option<Person>), String> {
         }
         match (*word, words.next()) {
             ("--app", Some(rule)) => rules.push(*rule),
-            ("--person", Some(name)) if person.is_none() => {
+            ("--person", Some(name)) if person.is_none() && service.is_none() => {
                 person = Some(Person::new(*name).map_err(|e| e.to_string())?)
+            }
+            ("--role", Some(name)) if role.is_none() && service.is_none() => {
+                role = Some(name.parse::<Role>().map_err(|e| e.to_string())?)
             }
             _ => return Err(format!("unexpected {word:?} after pair")),
         }
     }
-    match (all_apps, rules.is_empty()) {
-        (true, true) => Ok((Scope::all(), person)),
-        (false, false) => Ok((Scope::only(rules).map_err(|e| e.to_string())?, person)),
-        (true, false) => Err("--all-apps is every app: give it or --app, not both".into()),
-        (false, true) => Err("name what the device may use: --app, or --all-apps".into()),
-    }
+    let scope = match (all_apps, rules.is_empty()) {
+        (true, true) => Scope::all(),
+        (false, false) => Scope::only(rules).map_err(|e| e.to_string())?,
+        (true, false) => return Err("--all-apps is every app: give it or --app, not both".into()),
+        (false, true) => return Err("name what the device may use: --app, or --all-apps".into()),
+    };
+    let paired = match service {
+        Some(name) => PairedAs::Service(name),
+        None => PairedAs::Device {
+            role: role.unwrap_or(Role::Preview),
+            person,
+        },
+    };
+    Ok((scope, paired))
 }
 
 /// Whom the home's relay may carry: the gateway, the phones and back ends
@@ -746,18 +824,47 @@ fn qr(text: &str) -> String {
 #[cfg(test)]
 mod grant_tests {
     use super::grant_of;
+    use kuri_link::{PairedAs, Person, Role};
 
     #[test]
     fn a_pair_line_grants_only_what_it_names() {
-        let (scope, _) = grant_of(&["--app", "pub/get"]).unwrap();
+        let ana = || Some(Person::new("ana").unwrap());
+        let (scope, paired) = grant_of(&["--app", "pub/get"], None).unwrap();
         assert_eq!(scope.to_string(), "only pub/get");
-        let (scope, person) = grant_of(&["--all-apps", "--person", "ana"]).unwrap();
+        assert_eq!(paired, PairedAs::preview());
+        let (scope, paired) = grant_of(&["--all-apps", "--person", "ana"], None).unwrap();
         assert_eq!(scope.to_string(), "all apps");
-        assert_eq!(person.unwrap().as_str(), "ana");
+        let preview = PairedAs::Device {
+            role: Role::Preview,
+            person: ana(),
+        };
+        assert_eq!(paired, preview);
+        let (_, paired) =
+            grant_of(&["--all-apps", "--person", "ana", "--role", "setup"], None).unwrap();
+        let setup = PairedAs::Device {
+            role: Role::Setup,
+            person: ana(),
+        };
+        assert_eq!(paired, setup);
         // A line from an older program, or a hand-typed one, that names
         // nothing is refused, never taken for every app.
-        assert!(grant_of(&[]).is_err());
-        assert!(grant_of(&["--person", "ana"]).is_err());
-        assert!(grant_of(&["--app", "pub", "--all-apps"]).is_err());
+        assert!(grant_of(&[], None).is_err());
+        assert!(grant_of(&["--person", "ana"], None).is_err());
+        assert!(grant_of(&["--app", "pub", "--all-apps"], None).is_err());
+        assert!(grant_of(&["--app", "pub", "--role", "owner"], None).is_err());
+    }
+
+    #[test]
+    fn a_service_line_pairs_the_service_and_no_one() {
+        let setup = Person::new("setup").unwrap();
+        let (_, paired) = grant_of(&["--app", "dot"], Some(setup.clone())).unwrap();
+        assert_eq!(paired, PairedAs::Service(setup.clone()));
+        for words in [
+            &["--app", "dot", "--person", "ana"][..],
+            &["--app", "dot", "--role", "app"][..],
+            &[][..],
+        ] {
+            assert!(grant_of(words, Some(setup.clone())).is_err(), "{words:?}");
+        }
     }
 }

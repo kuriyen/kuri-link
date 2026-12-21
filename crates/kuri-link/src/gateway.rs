@@ -806,11 +806,18 @@ mod tests {
         let phone = NodeKey::generate();
         let id = phone.public();
         phones.insert(id).unwrap();
-        // The gateway's authorizer said nothing of the phone, so the back
-        // end hears nothing either.
+        // The gateway's authorizer said only the phone's role, the narrowest
+        // since it was paired with none, and the back end hears that alone:
+        // not what the phone claimed of itself.
         assert_eq!(
             whoami_naming_another(phone, home.bound_addr()).await,
-            seen(id, Value::Null)
+            seen(
+                id,
+                Value::Map(vec![(
+                    Value::Text("role".into()),
+                    Value::Text("preview".into())
+                )])
+            )
         );
         camera.shutdown().await;
         home.shutdown().await;

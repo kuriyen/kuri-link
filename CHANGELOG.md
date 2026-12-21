@@ -23,6 +23,20 @@ published, so an app with a Flutter front end depends on a tag.
 
 ## Unreleased
 
+- **A device is paired with a role, and a service's client as the service.**
+  `Pairing::issue_as` and `issue_with_key_as` take a `PairedAs`: a device
+  with a `Role` (`app`, `setup`, `page`, `preview`) and perhaps a person, or
+  `PairedAs::Service(NAME)`. Every request then claims its role,
+  `{"person": NAME, "role": ROLE}`, or `{"service": NAME, "role": "service"}`
+  with no person; back ends read them with `Caller::role` and
+  `Caller::service`. What a key is paired as never changes: `PeerSet::insert_as`
+  refuses another role or another service, and the ticket is spent. On the
+  gateway, `pair phone` and `pair browser` take `--role`, `preview` when it is
+  left out, and `pair service NAME` pairs a service's client.
+- **Breaking:** a device paired for no one now claims `{"role": "preview"}`,
+  not nothing, and one paired before roles is a `preview` device. The peers
+  file gains `@role:ROLE` and `@service:NAME`; a node from before this
+  release refuses a file that has them rather than read them as persons.
 - **Breaking, gateway program:** `pair phone` and `pair browser` name what
   the device may use, with `--app APP[/METHOD]` or with `--all-apps` for
   every app behind the gateway. Leaving both out, which used to grant every
