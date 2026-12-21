@@ -9,7 +9,8 @@ use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 
 use kuri_link::{
-    CallError, FaultCode, Methods, Node, NodeKey, Registration, Relays, Ticket, Value,
+    CallError, FaultCode, Methods, Node, NodeKey, PeerAddr, Registration, RelayUrl, Relays, Ticket,
+    Value,
 };
 
 const PROGRAM: &str = env!("CARGO_BIN_EXE_kuri-link-gateway");
@@ -1142,4 +1143,66 @@ fn the_gateway_refuses_a_directory_other_users_can_open() {
     let (gateway, ready) = start(&dir.0);
     assert!(ready.starts_with("gateway "), "{ready}");
     gateway.stop();
+}
+
+/// The relay the gateway serves itself carries a native device it paired,
+/// and never a key bound to a web page's origin to a client that names no
+/// origin, as a native one names none.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_gateways_own_relay_carries_each_key_from_where_it_lives() {
+    let dir = Scratch::new();
+    let at = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .to_string();
+    let url: RelayUrl = format!("http://{at}").parse().unwrap();
+    let relay_arg = url.to_string();
+    let (_gateway, _) = start_with(&dir.0, &["--serve-relay", &at, "--relay", &relay_arg]);
+    let through_relay = |mut ticket: Ticket| {
+        ticket.addr = PeerAddr::new(ticket.addr.id).with_relay(url.clone());
+        ticket
+    };
+    let relayed = || async {
+        Node::builder()
+            .relays(Relays::Custom(vec![url.clone()]))
+            .bind()
+            .await
+            .unwrap()
+    };
+
+    // A browser ticket for a page bound to no origin: carried natively too.
+    let page = relayed().await;
+    let ticket = command(&dir.0, &["pair", "browser", "--all-apps", "--role", "page"]).unwrap();
+    let ticket = through_relay(ticket.trim().parse().unwrap());
+    tokio::time::timeout(Duration::from_secs(30), page.pair(&ticket))
+        .await
+        .expect("pairs in time")
+        .expect("pairs through the relay");
+
+    // A setup page's ticket, bound to its origin: its temporary key is never
+    // carried for a client that names no origin, so it pairs nothing.
+    let native = relayed().await;
+    let ticket = command(
+        &dir.0,
+        &[
+            "pair",
+            "browser",
+            "--all-apps",
+            "--role",
+            "setup",
+            "--origin",
+            "https://setup.example",
+        ],
+    )
+    .unwrap();
+    let ticket = through_relay(ticket.trim().parse().unwrap());
+    let paired = tokio::time::timeout(Duration::from_secs(10), native.pair(&ticket)).await;
+    assert!(!matches!(paired, Ok(Ok(_))), "{paired:?}");
+    assert!(!command(&dir.0, &["status"])
+        .unwrap()
+        .contains(&native.id().to_string()));
+
+    page.shutdown().await;
+    native.shutdown().await;
 }

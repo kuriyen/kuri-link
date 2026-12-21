@@ -62,6 +62,9 @@ published, so an app with a Flutter front end depends on a tag.
   `pair browser --origin ORIGIN` binds the device, and a setup page's ticket
   must. Since `iroh-relay` does not pass the origin on, `--relay-access`
   never carries a bound device.
+- **The gateway can serve the home's relay itself.** `--serve-relay ADDR`
+  serves one on ADDR, as plain HTTP for a TLS proxy to front, carrying
+  what `--relay-access` would, each key only from where it lives.
 - **Breaking, gateway program:** `pair phone` and `pair browser` name what
   the device may use, with `--app APP[/METHOD]` or with `--all-apps` for
   every app behind the gateway. Leaving both out, which used to grant every

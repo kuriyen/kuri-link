@@ -627,8 +627,16 @@ Future<LinkNode> restartWithRelays(
 }
 ```
 
-A relay that ships with Kuri Link is planned. Until then, run `iroh-relay`.
-Next to a gateway, let the gateway decide whom it carries, so that a relay
+The gateway can serve the home's relay itself: `--serve-relay ADDR` serves
+one on ADDR as plain HTTP, which carries the gateway and the devices and back
+ends paired with it, each only from where it lives, since it sees each
+connection's `Origin` header (see binding a device to a web page's origin,
+above). Put a TLS proxy in front of it, which a web page on `https://` needs
+to reach it, and give the proxy's `https://` address with `--relay`. A relay
+of your own that knows the `Origin` header asks `Pairing::relays` the same
+question.
+
+Or run `iroh-relay`. Next to a gateway, let the gateway decide whom it carries, so that a relay
 meant for one home carries that home alone. Start the gateway with
 `--relay-access 127.0.0.1:3341`, and give the relay:
 

@@ -4,6 +4,7 @@
 //! ```text
 //! kuri-link-gateway [--dir DIR] [--port PORT] [--bind ADDR] [--relay URL]...
 //!                   [--port-mapping] [--local-discovery] [--relay-access ADDR]
+//!                   [--serve-relay ADDR]
 //! kuri-link-gateway [--dir DIR] pair phone|browser (--app APP[/METHOD]]... | --all-apps) [--person NAME [--adult | --owner]] [--role ROLE] [--origin ORIGIN]
 //! kuri-link-gateway [--dir DIR] pair service NAME (--app APP[/METHOD]]... | --all-apps)
 //! kuri-link-gateway [--dir DIR] pair back-end
@@ -52,6 +53,16 @@
 //! `iroh-relay` does not tell the gateway a connection's origin, so the
 //! gateway takes every key it asks about as a native client's, and a device
 //! bound to a web page's origin (`--origin`, below) is never carried by it.
+//!
+//! `--serve-relay ADDR` serves a relay from the gateway itself, on ADDR, as
+//! plain HTTP. It carries what `--relay-access` would, and sees each
+//! connection's `Origin` header besides, so it carries each key only from
+//! where it lives: a device bound to a web page's origin only from a browser
+//! on that origin; an app, a service's client, a back end and the gateway
+//! only from a native client, which names no origin. A web page on `https://`
+//! reaches a relay only over TLS, so put a TLS proxy in front of ADDR (one
+//! that passes the `Origin` header on, as they do) and give its `https://`
+//! address with `--relay`, which the gateway's tickets then carry.
 //!
 //! `pair phone` asks the running gateway for a ticket a phone redeems, and
 //! `pair back-end` for one a back end redeems; each pairs one device within
@@ -158,6 +169,7 @@ use std::io::IsTerminal;
 use std::net::{IpAddr, SocketAddr};
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use http_body_util::Full;
@@ -196,7 +208,7 @@ const KEY_HEADERS: [&str; 2] = ["x-iroh-nodeid", "x-iroh-endpoint-id"];
 
 const USAGE: &str = "usage: kuri-link-gateway [--dir DIR] [--port PORT] [--bind ADDR] \
                      [--relay URL]... [--port-mapping] [--local-discovery] \
-                     [--relay-access ADDR]\n       \
+                     [--relay-access ADDR] [--serve-relay ADDR]\n       \
                      kuri-link-gateway [--dir DIR] pair phone|browser \
                      (--app APP[/METHOD]... | --all-apps) [--person NAME [--adult | --owner]] \
                      [--role ROLE] [--origin ORIGIN] | \
@@ -220,6 +232,7 @@ struct Options {
     port_mapping: bool,
     local_discovery: bool,
     relay_access: Option<SocketAddr>,
+    serve_relay: Option<SocketAddr>,
 }
 
 async fn run() -> Result<(), String> {
@@ -277,6 +290,13 @@ async fn run() -> Result<(), String> {
                 .push(value()?.parse().map_err(|e| format!("--relay: {e}"))?),
             "--port-mapping" => options.port_mapping = true,
             "--local-discovery" => options.local_discovery = true,
+            "--serve-relay" => {
+                options.serve_relay = Some(
+                    value()?
+                        .parse()
+                        .map_err(|e| format!("--serve-relay: {e}"))?,
+                )
+            }
             "--relay-access" => {
                 let addr: SocketAddr = value()?
                     .parse()
@@ -430,15 +450,31 @@ async fn serve(dir: &Path, options: Options) -> Result<(), String> {
     let back_ends = PeerSet::open(dir.join("back-ends")).map_err(|e| at("back-ends", e))?;
     let gateway = Gateway::open(back_ends, dir.join("apps")).map_err(|e| at("apps", e))?;
     let control = listen(dir)?;
+    let carried = Carried {
+        gateway: key.public(),
+        phones: phones.clone(),
+        back_ends: gateway.pairing().peers().clone(),
+    };
+    // Served before the node binds, as the access checks below are
+    // answered: the node connects to its relay at once.
+    let relay = match options.serve_relay {
+        None => None,
+        Some(addr) => {
+            let mut relay = iroh_relay::server::RelayConfig::new(addr);
+            relay.access = Arc::new(carried.clone());
+            let mut config = iroh_relay::server::ServerConfig::default();
+            config.relay = Some(relay);
+            let server = iroh_relay::server::Server::spawn(config)
+                .await
+                .map_err(|e| format!("--serve-relay {addr}: {e}"))?;
+            Some(server)
+        }
+    };
     if let Some(addr) = options.relay_access {
         let listener = TcpListener::bind(addr)
             .await
             .map_err(|e| format!("--relay-access {addr}: {e}"))?;
-        let carried = Carried {
-            gateway: key.public(),
-            phones: phones.clone(),
-            back_ends: gateway.pairing().peers().clone(),
-        };
+        let carried = carried.clone();
         // Answer from now on: the relay checks the gateway's own key as soon
         // as the node connects to it, which can be before the router has
         // said whether it forwards a port.
@@ -498,6 +534,13 @@ async fn serve(dir: &Path, options: Options) -> Result<(), String> {
              and the devices paired with it"
         );
     }
+    if let Some(addr) = relay.as_ref().and_then(|r| r.http_addr()) {
+        eprintln!(
+            "serves a relay at http://{addr}, which carries the gateway and the devices \
+             paired with it, each from where it lives; a web page reaches it only through \
+             TLS in front of it, so give that https:// address with --relay"
+        );
+    }
     if home.household().held() {
         eprintln!("no device is served until setup brings the household up to date");
     }
@@ -523,6 +566,9 @@ async fn serve(dir: &Path, options: Options) -> Result<(), String> {
     };
     let _ = std::fs::remove_file(dir.join("control"));
     home.node.shutdown().await;
+    if let Some(relay) = relay {
+        let _ = relay.shutdown().await;
+    }
     if gave_up {
         // It would stay unreachable; started again, it binds afresh.
         return Err(
@@ -907,6 +953,42 @@ struct Carried {
     back_ends: PeerSet,
 }
 
+impl std::fmt::Debug for Carried {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Carried")
+            .field("gateway", &self.gateway.fmt_short())
+            .finish_non_exhaustive()
+    }
+}
+
+/// The relay the gateway serves sees each connection's `Origin` header, and
+/// carries each key only from where it lives.
+impl iroh_relay::server::AccessControl for Carried {
+    async fn on_connect(
+        &self,
+        request: &iroh_relay::server::ClientRequest,
+    ) -> iroh_relay::server::Access {
+        use iroh_relay::server::Access;
+        let Ok(key) = PeerId::from_bytes(request.endpoint_id().as_bytes()) else {
+            return Access::Deny { reason: None };
+        };
+        let mut origins = request.headers().get_all(hyper::header::ORIGIN).iter();
+        let origin = match (origins.next(), origins.next()) {
+            (None, _) => None,
+            // An origin that is not text is a browser's all the same, and
+            // matches no origin a device is bound to.
+            (Some(origin), None) => Some(origin.to_str().unwrap_or_default()),
+            (Some(_), Some(_)) => return Access::Deny { reason: None },
+        };
+        if self.admits(&key, origin) {
+            Access::Allow
+        } else {
+            tracing::debug!(key = %key.fmt_short(), ?origin, "the relay may not carry this key");
+            Access::Deny { reason: None }
+        }
+    }
+}
+
 impl Carried {
     fn admits(&self, key: &PeerId, origin: Option<&str>) -> bool {
         let native = origin.is_none() && (*key == self.gateway || self.back_ends.contains(key));
@@ -1107,5 +1189,76 @@ mod grant_tests {
         ] {
             assert!(grant_of(words, Some(setup.clone())).is_err(), "{words:?}");
         }
+    }
+}
+
+#[cfg(test)]
+mod relay_tests {
+    use super::Carried;
+    use iroh_relay::server::{Access, AccessControl, ClientRequest};
+    use kuri_link::{NodeKey, PairedAs, Pairing, PeerId, PeerSet, Role, Scope, WebOrigin};
+
+    fn carries(carried: &Carried, key: &PeerId, origins: &[&str]) -> bool {
+        let mut request = hyper::Request::builder().uri("/relay");
+        for origin in origins {
+            request = request.header(hyper::header::ORIGIN, *origin);
+        }
+        let (parts, ()) = request.body(()).unwrap().into_parts();
+        let id = iroh_base::EndpointId::from_bytes(key.as_bytes()).unwrap();
+        let request = ClientRequest::new(id, Default::default(), parts);
+        let access = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(carried.on_connect(&request));
+        matches!(access, Access::Allow)
+    }
+
+    #[test]
+    fn the_served_relay_carries_each_key_from_where_it_lives() {
+        let key = || NodeKey::generate().public();
+        let (gateway, setup, app, page, back_end, stranger) =
+            (key(), key(), key(), key(), key(), key());
+        let carried = Carried {
+            gateway,
+            phones: Pairing::new(PeerSet::new()),
+            back_ends: PeerSet::new(),
+        };
+        let phones = carried.phones.peers();
+        let bound = PairedAs::Device {
+            role: Role::Setup,
+            person: None,
+            origin: Some(WebOrigin::new("https://setup.example").unwrap()),
+        };
+        phones.insert_as(setup, Scope::all(), bound).unwrap();
+        phones
+            .insert_as(app, Scope::all(), PairedAs::device(Role::App, None))
+            .unwrap();
+        phones
+            .insert_as(page, Scope::all(), PairedAs::device(Role::Page, None))
+            .unwrap();
+        carried.back_ends.insert(back_end).unwrap();
+
+        let native: &[&str] = &[];
+        let at_setup: &[&str] = &["https://setup.example"];
+        let elsewhere: &[&str] = &["https://evil.example"];
+        for key in [gateway, back_end, app] {
+            assert!(carries(&carried, &key, native));
+            assert!(!carries(&carried, &key, at_setup), "never from a page");
+        }
+        assert!(carries(&carried, &setup, at_setup));
+        assert!(carries(&carried, &setup, &["HTTPS://SETUP.EXAMPLE:443"]));
+        assert!(!carries(&carried, &setup, native));
+        assert!(!carries(&carried, &setup, elsewhere));
+        assert!(
+            !carries(
+                &carried,
+                &setup,
+                &["https://setup.example", "https://setup.example"]
+            ),
+            "two origins are one too many"
+        );
+        assert!(carries(&carried, &page, elsewhere) && carries(&carried, &page, native));
+        assert!(!carries(&carried, &stranger, native));
+        assert!(!carries(&carried, &stranger, at_setup));
     }
 }

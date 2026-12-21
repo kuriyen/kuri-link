@@ -2007,6 +2007,8 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
+ "iroh-base",
+ "iroh-relay",
  "kuri-link",
  "qrcode",
  "tokio",

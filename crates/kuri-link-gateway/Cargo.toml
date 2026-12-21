@@ -15,9 +15,16 @@ publish.workspace = true
 http-body-util = "0.1"
 hyper = { version = "1", features = ["http1", "server"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
+# The relay the gateway can serve itself, which sees each connection's
+# origin as `iroh-relay` run on its own cannot pass on.
+iroh-relay.workspace = true
 kuri-link = { path = "../kuri-link" }
 # Tickets drawn as QR codes on the terminal, as the echo server draws its own.
 qrcode = { version = "0.14", default-features = false }
 tokio = { workspace = true, features = ["rt-multi-thread", "time", "net", "signal"] }
 tracing.workspace = true
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "registry", "std"] }
+
+[dev-dependencies]
+# For tests: the key type a relay's access check is given.
+iroh-base = "1.3"
