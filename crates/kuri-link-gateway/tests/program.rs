@@ -590,6 +590,33 @@ async fn roles_and_services_reach_the_back_end() {
     let what: What = echo.call_typed("what", &()).await.unwrap();
     assert_eq!(what, (some("ana"), some("setup"), None));
 
+    // Setup narrows a device and widens it again, in place: it pairs no
+    // more, and stays what it was paired as.
+    let id = browser.id().to_string();
+    assert_eq!(
+        command(&dir.0, &["scope", &id, "--app", "other"]).unwrap(),
+        format!("the phone {id} may use only other\n")
+    );
+    match echo.call_typed::<_, What>("what", &()).await {
+        Err(CallError::Fault(f)) => assert_eq!(f.code, FaultCode::Denied),
+        other => panic!("a narrowed device used what it no longer may: {other:?}"),
+    }
+    command(&dir.0, &["scope", &id, "--app", "echo"]).unwrap();
+    let what: What = echo.call_typed("what", &()).await.unwrap();
+    assert_eq!(what, (some("ana"), some("setup"), None));
+    let stranger = NodeKey::generate().public().to_string();
+    for args in [
+        &["scope", &stranger, "--app", "echo"][..],
+        &["scope", &id][..],
+        &["scope", &id, "--app", "echo", "--all-apps"][..],
+        &["scope", &id, "--app", "echo", "--role", "app"][..],
+        &["scope", &id, "--app", "echo", "--person", "bo"][..],
+        &["scope", "not-a-key", "--app", "echo"][..],
+    ] {
+        assert!(command(&dir.0, args).is_err(), "{args:?}");
+    }
+    assert!(!command(&dir.0, &["status"]).unwrap().contains(&stranger));
+
     let lines = [
         format!("{} ana's app, may use only echo", phone.id()),
         format!("{} the service setup, may use only echo", setup.id()),

@@ -522,7 +522,11 @@ computer; `setup`, a home's setup page; `page`, an app's web page; or
 role is. Every request then claims `{"role": ROLE}` beside its person, and a
 back end reads it with `caller.role()`. What each role may use is the back
 end's to say. A device's role never changes: a ticket for another role is
-refused, and spent; unpair the device and pair it anew.
+refused, and spent; unpair the device and pair it anew. What it may use can
+change without its pairing again: `PeerSet::rescope` gives a device already
+paired another scope and leaves what it is paired as (on the gateway,
+`scope KEY --app ...`), and refuses a key that is not paired rather than
+pair it.
 
 **A device in a web page can be bound to the page's origin.** Pair it as a
 `PairedAs::Device` with an `origin` (a `WebOrigin`, such as

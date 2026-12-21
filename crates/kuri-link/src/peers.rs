@@ -691,6 +691,27 @@ impl PeerSet {
         self.insert_for(peer, scope, None)
     }
 
+    /// Gives `peer`, already admitted, `scope` in place of the one it has,
+    /// and leaves what it is paired as: how a home's setup widens or narrows
+    /// a device when what its person may use changes, without the device
+    /// pairing again. Returns `false` if nothing changed.
+    ///
+    /// A peer not admitted is refused with [`io::ErrorKind::NotFound`] and
+    /// is not admitted, even one unpaired a moment before. A device of a
+    /// person the household refuses is refused as pairing it would be. If
+    /// the file cannot be written, the scope is kept as
+    /// [`PeerSet::insert_scoped`] keeps it.
+    pub fn rescope(&self, peer: PeerId, scope: Scope) -> io::Result<bool> {
+        self.insert_with(peer, scope, |old| {
+            old.cloned().ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!("{} is not paired", peer.fmt_short()),
+                )
+            })
+        })
+    }
+
     /// As [`PeerSet::insert_scoped`], and makes `peer` `person`'s. With no
     /// `person`, a peer already admitted stays whose it was, and a new one
     /// belongs to no one. A new peer is a [`Role::Preview`] device; one
@@ -1745,6 +1766,43 @@ mod tests {
         set.insert_for(setup, Scope::all(), Some(Person::new("ana").unwrap()))
             .unwrap();
         assert!(set.relays(&setup, at) && !set.relays(&setup, None));
+    }
+
+    #[test]
+    fn setup_widens_and_narrows_a_device_it_paired_and_no_other() {
+        let set = PeerSet::new();
+        let (phone, stranger) = (NodeKey::generate().public(), NodeKey::generate().public());
+        let paired = PairedAs::Device {
+            role: Role::Setup,
+            person: Some(Person::new("ana").unwrap()),
+            origin: Some(WebOrigin::new("https://setup.example").unwrap()),
+        };
+        set.insert_as(phone, Scope::only(["pub/get"]).unwrap(), paired.clone())
+            .unwrap();
+        assert!(set
+            .rescope(phone, Scope::only(["pub", "dot"]).unwrap())
+            .unwrap());
+        assert!(set.allows(&phone, "dot", "household.state"));
+        assert_eq!(
+            set.paired_as(&phone),
+            Some(paired.clone()),
+            "still what it was"
+        );
+        assert!(!set
+            .rescope(phone, Scope::only(["pub", "dot"]).unwrap())
+            .unwrap());
+        assert!(set
+            .rescope(phone, Scope::only(["pub/get"]).unwrap())
+            .unwrap());
+        assert!(!set.allows(&phone, "dot", "household.state"));
+        assert_eq!(set.paired_as(&phone), Some(paired));
+
+        for key in [stranger, phone] {
+            set.remove(&phone).unwrap();
+            let e = set.rescope(key, Scope::all()).unwrap_err();
+            assert_eq!(e.kind(), io::ErrorKind::NotFound);
+            assert!(!set.contains(&key), "never admitted by a rescope");
+        }
     }
 
     #[test]

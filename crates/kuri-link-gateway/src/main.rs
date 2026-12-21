@@ -10,6 +10,7 @@
 //! kuri-link-gateway [--dir DIR] pair back-end
 //! kuri-link-gateway [--dir DIR] household [set NUMBER WORD...]
 //! kuri-link-gateway [--dir DIR] status
+//! kuri-link-gateway [--dir DIR] scope KEY (--app APP[/METHOD]]... | --all-apps)
 //! kuri-link-gateway [--dir DIR] unpair KEY
 //! ```
 //!
@@ -158,11 +159,13 @@
 //!
 //! `status` lists the apps that back ends registered and whether each is
 //! served now, then the paired phones, each with what it may use and whose
-//! it is, and back
-//! ends. `unpair KEY` removes a
-//! phone or a back end by the key `status` shows: a phone is refused from its
-//! next request, and a back end's registration ends at once and its apps are
-//! released.
+//! it is, and back ends. `scope KEY` gives a phone already paired what
+//! `--app` or `--all-apps` names in place of what it had, from its next
+//! request, and leaves what it is paired as: how setup widens or narrows a
+//! person's devices without their pairing again. A key not paired is
+//! refused, never paired by it. `unpair KEY` removes a phone or a back end
+//! by the key `status` shows: a phone is refused from its next request, and
+//! a back end's registration ends at once and its apps are released.
 
 use std::convert::Infallible;
 use std::io::IsTerminal;
@@ -213,7 +216,8 @@ const USAGE: &str = "usage: kuri-link-gateway [--dir DIR] [--port PORT] [--bind 
                      (--app APP[/METHOD]... | --all-apps) [--person NAME [--adult | --owner]] \
                      [--role ROLE] [--origin ORIGIN] | \
                      pair service NAME (--app APP[/METHOD]... | --all-apps) | pair back-end | \
-                     household [set NUMBER WORD...] | status | unpair KEY";
+                     household [set NUMBER WORD...] | status | \
+                     scope KEY (--app APP[/METHOD]... | --all-apps) | unpair KEY";
 
 #[tokio::main]
 async fn main() {
@@ -322,8 +326,10 @@ async fn run() -> Result<(), String> {
         None => default_dir()?,
     };
     let words: Vec<&str> = command.iter().map(String::as_str).collect();
-    if (!scope.is_empty() || all_apps) && words.first() != Some(&"pair") {
-        return Err("--app and --all-apps go with pair phone, pair browser or pair service".into());
+    if (!scope.is_empty() || all_apps) && !matches!(words.first(), Some(&("pair" | "scope"))) {
+        return Err(
+            "--app and --all-apps go with pair phone, pair browser, pair service or scope".into(),
+        );
     }
     if person.is_some() && !matches!(words.as_slice(), ["pair", "phone" | "browser"]) {
         return Err("--person goes with pair phone or pair browser".into());
@@ -409,6 +415,27 @@ async fn run() -> Result<(), String> {
                 },
                 TICKET_TTL.as_secs() / 60,
             );
+            Ok(())
+        }
+        ["scope", key] => {
+            key.parse::<PeerId>().map_err(|e| format!("{key}: {e}"))?;
+            if all_apps == !scope.is_empty() {
+                return Err(
+                    "name what the phone may use from now on: --app APP or --app APP/METHOD, \
+                     repeated, or --all-apps"
+                        .into(),
+                );
+            }
+            Scope::only(scope.iter().cloned()).map_err(|e| format!("--app: {e}"))?;
+            let mut line = format!("scope {key}");
+            for rule in &scope {
+                line.push_str(" --app ");
+                line.push_str(rule);
+            }
+            if all_apps {
+                line.push_str(" --all-apps");
+            }
+            print!("{}", ask(&dir, &line).await?);
             Ok(())
         }
         ["status"] | ["unpair", _] | ["household"] | ["household", "set", _, ..] => {
@@ -744,6 +771,22 @@ impl Home {
                 Ok(format!("household {number}\n"))
             }
             ["household"] => Ok(self.household_text()),
+            ["scope", key, rest @ ..] => {
+                let key: PeerId = key.parse().map_err(|e| format!("{key}: {e}"))?;
+                let scope = scope_of(rest)?;
+                let changed =
+                    self.phones
+                        .peers()
+                        .rescope(key, scope.clone())
+                        .map_err(|e| match e.kind() {
+                            std::io::ErrorKind::NotFound => {
+                                format!("no phone is paired with the key {key}")
+                            }
+                            _ => e.to_string(),
+                        })?;
+                tracing::info!(phone = %key.fmt_short(), %scope, changed, "set what a phone may use");
+                Ok(format!("the phone {key} may use {scope}\n"))
+            }
             ["unpair", key] => {
                 let key: PeerId = key.parse().map_err(|e| format!("{key}: {e}"))?;
                 let unpaired = |set: &PeerSet| set.remove(&key).map_err(|e| e.to_string());
@@ -878,6 +921,16 @@ impl Home {
         }
         out
     }
+}
+
+/// What a `scope` line gives a phone already paired: `--app` words or
+/// `--all-apps`, as a `pair` line names them, and nothing else.
+fn scope_of(words: &[&str]) -> Result<Scope, String> {
+    let (scope, paired, member) = grant_of(words, None)?;
+    if paired != PairedAs::preview() || member.is_some() {
+        return Err("scope takes --app or --all-apps, and nothing else".into());
+    }
+    Ok(scope)
 }
 
 /// What a `pair` line gives the device: its scope, named by `--app` words
