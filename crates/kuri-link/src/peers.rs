@@ -259,8 +259,9 @@ impl FromStr for Role {
 /// A web page's origin, as a browser names it in the `Origin` header of
 /// every connection it makes: `http://` or `https://` and a host, with a
 /// port only when it is not the scheme's own. Read ignoring case, with the
-/// scheme's own port and one trailing `/` dropped, so
-/// `HTTPS://Setup.Example:443/` is `https://setup.example`.
+/// scheme's own port and one trailing `/` dropped, and an IPv6 address
+/// written as the URL standard writes it, so `HTTPS://Setup.Example:443/` is
+/// `https://setup.example` and `http://[0:0::0001]` is `http://[::1]`.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct WebOrigin(String);
 
@@ -284,12 +285,12 @@ impl WebOrigin {
             // An IPv6 address, in brackets.
             Some(v6) => {
                 let (address, after) = v6.split_once(']').ok_or_else(bad)?;
-                address.parse::<std::net::Ipv6Addr>().map_err(|_| bad())?;
+                let address = address.parse::<std::net::Ipv6Addr>().map_err(|_| bad())?;
                 let port = match after {
                     "" => None,
                     after => Some(after.strip_prefix(':').ok_or_else(bad)?),
                 };
-                (&rest[..address.len() + 2], port)
+                (format!("[{}]", ipv6_as_browsers_say_it(address)), port)
             }
             None => {
                 let (host, port) = match rest.rsplit_once(':') {
@@ -304,7 +305,7 @@ impl WebOrigin {
                 if !fits {
                     return Err(bad());
                 }
-                (host, port)
+                (host.to_owned(), port)
             }
         };
         let port = match port {
@@ -330,6 +331,41 @@ impl WebOrigin {
     pub fn as_str(&self) -> &str {
         &self.0
     }
+}
+
+/// An IPv6 address as the URL standard writes it, and so as a browser says
+/// it in an `Origin`: eight groups of lower-case hex without leading zeros,
+/// the first longest run of two or more zero groups as `::`, and never a
+/// dotted IPv4 tail, which Rust's own form uses for a mapped address.
+fn ipv6_as_browsers_say_it(address: std::net::Ipv6Addr) -> String {
+    let groups = address.segments();
+    let (mut run, mut best) = ((0, 0), (0, 0));
+    for (i, group) in groups.iter().enumerate() {
+        if *group == 0 {
+            run = if run.1 == 0 {
+                (i, 1)
+            } else {
+                (run.0, run.1 + 1)
+            };
+            if run.1 > best.1 {
+                best = run;
+            }
+        } else {
+            run = (0, 0);
+        }
+    }
+    let hex = |groups: &[u16]| {
+        groups
+            .iter()
+            .map(|g| format!("{g:x}"))
+            .collect::<Vec<_>>()
+            .join(":")
+    };
+    if best.1 < 2 {
+        return hex(&groups);
+    }
+    let (start, end) = (best.0, best.0 + best.1);
+    format!("{}::{}", hex(&groups[..start]), hex(&groups[end..]))
 }
 
 impl fmt::Display for WebOrigin {
@@ -455,14 +491,19 @@ impl PairedAs {
     ///
     /// A device bound to an origin is carried only from that origin. One
     /// bound to none is carried only with no `Origin`, except a `page` or
-    /// `preview` device, which may live in any web page. A service's client
-    /// is carried only with no `Origin`. An `Origin` that does not read,
+    /// `preview` device, which may live in any web page. An `app` device and
+    /// a service's client are carried only with no `Origin`, even one made
+    /// bound by hand past [`PairedAs::check`]. An `Origin` that does not read,
     /// such as a sandboxed page's `null`, is a browser's and matches no
     /// origin.
     pub fn reached_from(&self, origin: Option<&str>) -> bool {
         let said = origin.map(WebOrigin::new);
         match self {
-            PairedAs::Service(_) => said.is_none(),
+            // An app is native, whatever it was built with.
+            PairedAs::Service(_)
+            | PairedAs::Device {
+                role: Role::App, ..
+            } => said.is_none(),
             PairedAs::Device {
                 role,
                 origin: bound,
@@ -1673,6 +1714,12 @@ mod tests {
             ("https://192.168.1.2:8443", "https://192.168.1.2:8443"),
             ("http://[::1]:3000", "http://[::1]:3000"),
             ("https://[2001:db8::1]", "https://[2001:db8::1]"),
+            ("https://[2001:0DB8::0001]", "https://[2001:db8::1]"),
+            ("http://[0:0:0:0:0:0:0:1]:3000", "http://[::1]:3000"),
+            ("https://[::ffff:192.0.2.1]", "https://[::ffff:c000:201]"),
+            ("https://[1:0:0:2:0:0:0:3]", "https://[1:0:0:2::3]"),
+            ("https://[1:0:2:0:3:0:4:0]", "https://[1:0:2:0:3:0:4:0]"),
+            ("https://[::]", "https://[::]"),
         ] {
             assert_eq!(WebOrigin::new(text).unwrap().as_str(), read, "{text}");
         }
@@ -1732,8 +1779,11 @@ mod tests {
             assert!(paired.reached_from(None) && paired.reached_from(elsewhere));
             assert!(paired.reached_from(sandboxed));
         }
-        // An app is never bound to an origin.
+        // An app is never bound to an origin, and one made bound by hand,
+        // past `check`, is still carried only natively.
         assert!(bound(Role::App).check().is_err());
+        assert!(!bound(Role::App).reached_from(at));
+        assert!(bound(Role::App).reached_from(None));
 
         let set = PeerSet::new();
         let (setup, app, gone) = (
@@ -1761,7 +1811,20 @@ mod tests {
         };
         let e = set.insert_as(setup, Scope::all(), moved).unwrap_err();
         assert_eq!(e.kind(), io::ErrorKind::InvalidInput);
+        let unbound = PairedAs::device(Role::Setup, None);
+        let e = set
+            .insert_as(setup, Scope::all(), unbound.clone())
+            .unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::InvalidInput, "nor is it unbound");
         assert!(set.relays(&setup, at));
+        set.insert_as(setup, Scope::all(), bound(Role::Setup))
+            .expect("paired again as it is");
+        let native_setup = NodeKey::generate().public();
+        set.insert_as(native_setup, Scope::all(), unbound).unwrap();
+        let e = set
+            .insert_as(native_setup, Scope::all(), bound(Role::Setup))
+            .unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::InvalidInput, "nor bound later");
         // Paired again without a role named, it keeps its origin.
         set.insert_for(setup, Scope::all(), Some(Person::new("ana").unwrap()))
             .unwrap();

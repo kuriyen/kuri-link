@@ -313,7 +313,8 @@ impl Pairing {
     /// device with a role, perhaps a person's, or a service's client. A
     /// device already paired redeems it only if it is already paired as the
     /// same service or with the same role (see [`PeerSet::insert_as`]); the
-    /// ticket is spent either way.
+    /// ticket is spent either way. A `paired` that [`PairedAs::check`]
+    /// refuses pairs nothing.
     pub fn issue_as(
         &self,
         addr: PeerAddr,
@@ -641,6 +642,9 @@ fn claimed_scope(claims: &Value) -> Result<Option<(Scope, Pairs)>, AppError> {
         (None, None, None) => Pairs::Kept(person),
         (None, None, Some(_)) => return Err(malformed()),
     };
+    if let Pairs::As(paired) = &pairs {
+        paired.check().map_err(|_| malformed())?;
+    }
     Ok(Some((scope, pairs)))
 }
 
@@ -1246,6 +1250,12 @@ mod tests {
             (text("origin"), text("https://setup.example")),
         ]);
         assert!(claimed_scope(&origin_alone).is_err());
+        let bound_app = Value::Map(vec![
+            (text("scope"), Value::Null),
+            (text("role"), text("app")),
+            (text("origin"), text("https://setup.example")),
+        ]);
+        assert!(claimed_scope(&bound_app).is_err());
         let unread = Value::Map(vec![
             (text("scope"), Value::Null),
             (text("role"), text("setup")),
