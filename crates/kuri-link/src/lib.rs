@@ -77,7 +77,8 @@ pub use node::{
     RESERVED_PREFIX,
 };
 pub use pairing::{
-    PairError, PairToken, Pairing, Ticket, TicketError, PAIR_APP, PAIR_KEY_METHOD, PAIR_METHOD,
+    PairError, PairToken, Pairing, Ticket, TicketError, TicketState, PAIR_APP, PAIR_KEY_METHOD,
+    PAIR_METHOD,
 };
 pub use peers::{
     PairedAs, PairedAsError, PeerSet, Person, PersonError, Role, RoleError, Scope, ScopeError,

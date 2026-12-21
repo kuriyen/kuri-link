@@ -11,6 +11,8 @@
 //! kuri-link-gateway [--dir DIR] household [set NUMBER WORD...]
 //! kuri-link-gateway [--dir DIR] status
 //! kuri-link-gateway [--dir DIR] scope KEY (--app APP[/METHOD]]... | --all-apps)
+//! kuri-link-gateway [--dir DIR] ticket NAME
+//! kuri-link-gateway [--dir DIR] withdraw NAME
 //! kuri-link-gateway [--dir DIR] unpair KEY
 //! ```
 //!
@@ -163,7 +165,13 @@
 //! `--app` or `--all-apps` names in place of what it had, from its next
 //! request, and leaves what it is paired as: how setup widens or narrows a
 //! person's devices without their pairing again. A key not paired is
-//! refused, never paired by it. `unpair KEY` removes a phone or a back end
+//! refused, never paired by it. `ticket NAME` says where the ticket of that
+//! name stands, the name `pair` gives beside it and `Ticket::id` says:
+//! `live`, `redeemed KEY` with the key it paired, or `gone` (expired,
+//! withdrawn, unknown, or redeemed more than a day ago or before the gateway
+//! last started). `withdraw NAME` withdraws a ticket not yet redeemed. So a
+//! home's setup keeps a ticket's name, never the ticket, and learns which
+//! device it paired. `unpair KEY` removes a phone or a back end
 //! by the key `status` shows: a phone is refused from its next request, and
 //! a back end's registration ends at once and its apps are released.
 
@@ -183,7 +191,7 @@ use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::rt::{TokioIo, TokioTimer};
 use kuri_link::{
     Gateway, Given, Household, Member, Node, PairedAs, Pairing, PeerAddr, PeerId, PeerSet, Person,
-    Reach, RelayUrl, Relays, Role, Scope, Source, WebOrigin,
+    Reach, RelayUrl, Relays, Role, Scope, Source, TicketState, WebOrigin,
 };
 use qrcode::render::unicode::Dense1x2;
 use qrcode::QrCode;
@@ -217,7 +225,8 @@ const USAGE: &str = "usage: kuri-link-gateway [--dir DIR] [--port PORT] [--bind 
                      [--role ROLE] [--origin ORIGIN] | \
                      pair service NAME (--app APP[/METHOD]... | --all-apps) | pair back-end | \
                      household [set NUMBER WORD...] | status | \
-                     scope KEY (--app APP[/METHOD]... | --all-apps) | unpair KEY";
+                     scope KEY (--app APP[/METHOD]... | --all-apps) | ticket NAME | \
+                     withdraw NAME | unpair KEY";
 
 #[tokio::main]
 async fn main() {
@@ -405,8 +414,12 @@ async fn run() -> Result<(), String> {
             if std::io::stderr().is_terminal() {
                 eprintln!("{}", qr(ticket));
             }
+            let id = ticket
+                .parse::<kuri_link::Ticket>()
+                .map(|t| t.id())
+                .unwrap_or_default();
             eprintln!(
-                "the ticket above pairs one {} with the gateway within {} minutes",
+                "the ticket above, named {id}, pairs one {} with the gateway within {} minutes",
                 match words[1] {
                     "phone" => "phone",
                     "browser" => "browser",
@@ -438,7 +451,12 @@ async fn run() -> Result<(), String> {
             print!("{}", ask(&dir, &line).await?);
             Ok(())
         }
-        ["status"] | ["unpair", _] | ["household"] | ["household", "set", _, ..] => {
+        ["status"]
+        | ["unpair", _]
+        | ["ticket", _]
+        | ["withdraw", _]
+        | ["household"]
+        | ["household", "set", _, ..] => {
             print!("{}", ask(&dir, &command.join(" ")).await?);
             Ok(())
         }
@@ -786,6 +804,28 @@ impl Home {
                         })?;
                 tracing::info!(phone = %key.fmt_short(), %scope, changed, "set what a phone may use");
                 Ok(format!("the phone {key} may use {scope}\n"))
+            }
+            ["ticket", id] => {
+                let pairings = [self.phones.clone(), self.gateway.pairing().clone()];
+                let state = pairings
+                    .iter()
+                    .map(|pairing| pairing.ticket(id))
+                    .find(|state| *state != TicketState::Gone)
+                    .unwrap_or(TicketState::Gone);
+                Ok(match state {
+                    TicketState::Live => "live\n".into(),
+                    TicketState::Redeemed(key) => format!("redeemed {key}\n"),
+                    TicketState::Gone => "gone\n".into(),
+                })
+            }
+            ["withdraw", id] => {
+                let withdrawn = self.phones.withdraw(id) | self.gateway.pairing().withdraw(id);
+                if withdrawn {
+                    tracing::info!(ticket = %id, "withdrew a ticket");
+                    Ok(format!("withdrew the ticket {id}\n"))
+                } else {
+                    Err(format!("no ticket named {id} can still be redeemed"))
+                }
             }
             ["unpair", key] => {
                 let key: PeerId = key.parse().map_err(|e| format!("{key}: {e}"))?;

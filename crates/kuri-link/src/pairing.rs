@@ -139,6 +139,38 @@ struct TicketWire {
 #[error("not a pairing ticket: {0}")]
 pub struct TicketError(String);
 
+impl Ticket {
+    /// The ticket's name: what a home's setup keeps of it, to ask the back
+    /// end whether it was redeemed and by whom ([`Pairing::ticket`]), or to
+    /// withdraw it ([`Pairing::withdraw`]). Hashed from the token, so it
+    /// pairs nothing and says nothing of the token.
+    pub fn id(&self) -> String {
+        ticket_id(&self.token)
+    }
+}
+
+/// What [`Ticket::id`] says: 32 lower-case hex digits.
+fn ticket_id(token: &PairToken) -> String {
+    let mut hasher = blake3::Hasher::new_derive_key("kuri-link 2026-12 ticket id");
+    hasher.update(token.as_bytes());
+    data_encoding::HEXLOWER.encode(&hasher.finalize().as_bytes()[..16])
+}
+
+/// Where a ticket stands, by its [`Ticket::id`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TicketState {
+    /// Not yet redeemed, and not expired.
+    Live,
+    /// Redeemed: the key it paired.
+    Redeemed(PeerId),
+    /// Expired, withdrawn, or never issued here; or redeemed more than a day
+    /// ago, or before the back end last started.
+    Gone,
+}
+
+/// How long [`Pairing::ticket`] remembers whom a ticket paired.
+const REDEEMED_KEPT: Duration = Duration::from_secs(24 * 60 * 60);
+
 impl fmt::Display for Ticket {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let wire = TicketWire {
@@ -221,6 +253,8 @@ impl FromStr for Ticket {
 pub struct Pairing {
     peers: PeerSet,
     tokens: Arc<Mutex<HashMap<PairToken, Outstanding>>>,
+    /// The tickets redeemed lately, by name: the key each paired, and when.
+    redeemed: Redeemed,
     /// The application whose method `pair` redeems a ticket: [`PAIR_APP`],
     /// or a gateway's own door for back ends.
     door: &'static str,
@@ -267,6 +301,7 @@ impl Pairing {
         Pairing {
             peers,
             tokens: Arc::default(),
+            redeemed: Arc::default(),
             door,
         }
     }
@@ -434,6 +469,40 @@ impl Pairing {
             })
     }
 
+    /// Where the ticket named `id` ([`Ticket::id`]) stands.
+    pub fn ticket(&self, id: &str) -> TicketState {
+        let live = self
+            .tokens()
+            .iter()
+            .any(|(token, ticket)| ticket.live() && ticket_id(token) == id);
+        if live {
+            return TicketState::Live;
+        }
+        let mut redeemed = lock(&self.redeemed);
+        redeemed.retain(|_, (_, at)| at.elapsed() < REDEEMED_KEPT);
+        match redeemed.get(id) {
+            Some((key, _)) => TicketState::Redeemed(*key),
+            None => TicketState::Gone,
+        }
+    }
+
+    /// Withdraws the ticket named `id` ([`Ticket::id`]). Returns whether it
+    /// could still have been redeemed.
+    pub fn withdraw(&self, id: &str) -> bool {
+        let mut tokens = self.tokens();
+        let found = tokens
+            .iter()
+            .find(|(token, _)| ticket_id(token) == id)
+            .map(|(token, ticket)| (*token, ticket.live()));
+        match found {
+            Some((token, live)) => {
+                tokens.remove(&token);
+                live
+            }
+            None => false,
+        }
+    }
+
     /// Withdraws `ticket`. Returns whether it could still have been redeemed.
     pub fn revoke(&self, ticket: &Ticket) -> bool {
         let removed = self.tokens().remove(&ticket.token);
@@ -446,11 +515,12 @@ impl Pairing {
     }
 
     /// Spends `token`. Returns its ticket if it was live.
-    fn redeem(&self, token: &[u8]) -> Option<Outstanding> {
-        let token = <[u8; 16]>::try_from(token).ok()?;
+    fn redeem(&self, token: &[u8]) -> Option<(PairToken, Outstanding)> {
+        let token = PairToken(<[u8; 16]>::try_from(token).ok()?);
         self.tokens()
-            .remove(&PairToken(token))
+            .remove(&token)
             .filter(Outstanding::live)
+            .map(|ticket| (token, ticket))
     }
 
     fn tokens(&self) -> MutexGuard<'_, HashMap<PairToken, Outstanding>> {
@@ -463,6 +533,7 @@ impl Pairing {
     pub(crate) fn service(&self) -> PairService {
         PairService {
             peers: self.peers.clone(),
+            redeemed: self.redeemed.clone(),
         }
     }
 }
@@ -495,15 +566,15 @@ impl Authorizer for Pairing {
             // Only the ticket's own temporary key, which the handshake proved,
             // and the method learns which ticket it came with.
             ticket
-                .filter(|ticket| ticket.temporary == Some(req.peer))
-                .map(|ticket| pair_key_claims(&ticket, req.credential.unwrap_or_default()))
+                .filter(|(_, ticket)| ticket.temporary == Some(req.peer))
+                .map(|(token, ticket)| pair_key_claims(&ticket, &token))
                 .ok_or_else(|| not_paired(&req.peer))
         } else {
             // A temporary key never pairs itself: it would outlive its ticket.
             // A redeemed ticket hands its scope to the method; a device
             // already paired may call the door without one, and keeps its own.
-            match ticket.filter(|ticket| ticket.temporary != Some(req.peer)) {
-                Some(ticket) => Ok(scope_claims(&ticket)),
+            match ticket.filter(|(_, ticket)| ticket.temporary != Some(req.peer)) {
+                Some((token, ticket)) => Ok(scope_claims(&ticket, ticket_id(&token))),
                 None if self.peers.contains(&req.peer) => Ok(Value::Null),
                 None => Err(not_paired(&req.peer)),
             }
@@ -538,8 +609,11 @@ pub(crate) fn pair_key_message(
 
 /// What the door tells `pair` about the ticket its caller presented: the
 /// scope the device is to have, and whose it is if the ticket says.
-fn scope_claims(ticket: &Outstanding) -> Value {
-    let mut claims = vec![(Value::Text("scope".into()), scope_value(&ticket.scope))];
+fn scope_claims(ticket: &Outstanding, id: String) -> Value {
+    let mut claims = vec![
+        (Value::Text("scope".into()), scope_value(&ticket.scope)),
+        (Value::Text("ticket".into()), Value::Text(id)),
+    ];
     claims.extend(pairs_entries(ticket));
     Value::Map(claims)
 }
@@ -649,14 +723,18 @@ fn claimed_scope(claims: &Value) -> Result<Option<(Scope, Pairs)>, AppError> {
 }
 
 /// What the door tells `pair-key` about the ticket its caller presented.
-fn pair_key_claims(ticket: &Outstanding, token: &[u8]) -> Value {
+fn pair_key_claims(ticket: &Outstanding, token: &PairToken) -> Value {
     let mut claims = vec![
         (Value::Text("scope".into()), scope_value(&ticket.scope)),
+        (Value::Text("ticket".into()), Value::Text(ticket_id(token))),
         (
             Value::Text("issuer".into()),
             Value::Bytes(ticket.issuer.as_bytes().to_vec()),
         ),
-        (Value::Text("token".into()), Value::Bytes(token.to_vec())),
+        (
+            Value::Text("token".into()),
+            Value::Bytes(token.as_bytes().to_vec()),
+        ),
     ];
     claims.extend(pairs_entries(ticket));
     Value::Map(claims)
@@ -678,6 +756,27 @@ fn field<const N: usize>(map: &Value, name: &str) -> Option<[u8; N]> {
 /// `pair-key`, connected as the temporary key of the ticket it presented.
 pub(crate) struct PairService {
     peers: PeerSet,
+    redeemed: Redeemed,
+}
+
+/// Tickets redeemed lately, by name: the key each paired, and when.
+type Redeemed = Arc<Mutex<HashMap<String, (PeerId, Instant)>>>;
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// The name of the ticket the door's claims came with, if one did.
+fn claimed_ticket(claims: &Value) -> Option<String> {
+    let Value::Map(entries) = claims else {
+        return None;
+    };
+    entries.iter().find_map(|(k, v)| match (k, v) {
+        (Value::Text(k), Value::Text(id)) if k == "ticket" => Some(id.clone()),
+        _ => None,
+    })
 }
 
 impl PairService {
@@ -752,7 +851,14 @@ impl Service for PairService {
             .map_err(|e| e.to_string())
             .and_then(|inserted| inserted.map_err(|e| e.to_string()));
             match stored {
-                Ok(_) => Ok(Value::Null),
+                Ok(_) => {
+                    if let Some(id) = claimed_ticket(&caller.claims) {
+                        let mut redeemed = lock(&self.redeemed);
+                        redeemed.retain(|_, (_, at)| at.elapsed() < REDEEMED_KEPT);
+                        redeemed.insert(id, (peer, Instant::now()));
+                    }
+                    Ok(Value::Null)
+                }
                 Err(e) => Err(AppError::Failed(format!("storing the pairing: {e}"))),
             }
         })
@@ -1203,6 +1309,80 @@ mod tests {
     }
 
     #[test]
+    fn setup_learns_by_a_tickets_name_whom_it_paired_and_can_withdraw_it() {
+        let pairing = Pairing::new(PeerSet::new());
+        let addr = || PeerAddr::new(issuer());
+        let minute = Duration::from_secs(60);
+
+        // An ordinary ticket, redeemed by the device's own key.
+        let ticket = pairing.issue(addr(), minute);
+        let id = ticket.id();
+        assert_eq!(id.len(), 32);
+        assert!(id
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()));
+        assert_ne!(id, data_encoding::HEXLOWER.encode(ticket.token.as_bytes()));
+        assert_eq!(pairing.ticket(&id), TicketState::Live);
+        let phone = NodeKey::generate().public();
+        let caller = door(&pairing, phone, PAIR_METHOD, ticket.token.as_bytes()).unwrap();
+        call(&pairing, caller, PAIR_METHOD, Value::Null).unwrap();
+        assert_eq!(pairing.ticket(&id), TicketState::Redeemed(phone));
+        assert!(!pairing.withdraw(&id), "spent");
+
+        // A browser's ticket names the long-term key it paired, not the
+        // temporary one.
+        let (pairing, ticket, temporary, long, sig) = browser();
+        let caller = door(
+            &pairing,
+            temporary,
+            PAIR_KEY_METHOD,
+            ticket.token.as_bytes(),
+        )
+        .unwrap();
+        call(
+            &pairing,
+            caller,
+            PAIR_KEY_METHOD,
+            pair_key_args(&long.public(), &sig),
+        )
+        .unwrap();
+        assert_eq!(
+            pairing.ticket(&ticket.id()),
+            TicketState::Redeemed(long.public())
+        );
+
+        // Withdrawn, a ticket pairs nothing.
+        let ticket = pairing.issue(addr(), minute);
+        assert!(pairing.withdraw(&ticket.id()));
+        assert_eq!(pairing.ticket(&ticket.id()), TicketState::Gone);
+        assert!(!pairing.withdraw(&ticket.id()));
+        let late = NodeKey::generate().public();
+        assert!(door(&pairing, late, PAIR_METHOD, ticket.token.as_bytes()).is_none());
+        assert!(!pairing.peers().contains(&late));
+        assert_eq!(pairing.ticket("0123"), TicketState::Gone);
+
+        // A ticket whose pairing fails pairs no one, and names no one.
+        let set = PeerSet::new();
+        let pairing = Pairing::new(set.clone());
+        let service = NodeKey::generate().public();
+        set.insert_as(
+            service,
+            Scope::all(),
+            PairedAs::Service(Person::new("setup").unwrap()),
+        )
+        .unwrap();
+        let ticket = pairing.issue_for(
+            addr(),
+            minute,
+            Scope::all(),
+            Some(Person::new("ana").unwrap()),
+        );
+        let caller = door(&pairing, service, PAIR_METHOD, ticket.token.as_bytes()).unwrap();
+        assert!(call(&pairing, caller, PAIR_METHOD, Value::Null).is_err());
+        assert_eq!(pairing.ticket(&ticket.id()), TicketState::Gone);
+    }
+
+    #[test]
     fn a_tickets_origin_reaches_the_relay_and_the_device() {
         let pairing = Pairing::new(PeerSet::new());
         let setup = PairedAs::Device {
@@ -1224,7 +1404,7 @@ mod tests {
         // And the door hands the origin on, to be kept with the device.
         let outstanding = pairing.tokens().get(&ticket.token).cloned().unwrap();
         assert_eq!(
-            claimed_scope(&scope_claims(&outstanding)).unwrap(),
+            claimed_scope(&scope_claims(&outstanding, ticket.id())).unwrap(),
             Some((Scope::all(), Pairs::As(setup)))
         );
         // A ticket for an app is carried natively alone; one from before

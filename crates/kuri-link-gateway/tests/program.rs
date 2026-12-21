@@ -1233,3 +1233,53 @@ async fn the_gateways_own_relay_carries_each_key_from_where_it_lives() {
     page.shutdown().await;
     native.shutdown().await;
 }
+
+/// Setup keeps a ticket's name, asks the gateway whom it paired, and
+/// withdraws one not yet redeemed, for a phone or a back end alike.
+#[tokio::test(flavor = "multi_thread")]
+async fn setup_asks_after_a_ticket_by_its_name_and_withdraws_it() {
+    let dir = Scratch::new();
+    let (_gateway, _) = start(&dir.0);
+    let issue =
+        |args: &[&str]| -> Ticket { command(&dir.0, args).unwrap().trim().parse().unwrap() };
+
+    let phone_ticket = issue(&["pair", "phone", "--app", "echo", "--person", "ana"]);
+    let id = phone_ticket.id();
+    assert_eq!(command(&dir.0, &["ticket", &id]).unwrap(), "live\n");
+    let phone = Node::builder().relays(Relays::None).bind().await.unwrap();
+    phone.pair(&phone_ticket).await.expect("pairs");
+    assert_eq!(
+        command(&dir.0, &["ticket", &id]).unwrap(),
+        format!("redeemed {}\n", phone.id())
+    );
+    assert!(command(&dir.0, &["withdraw", &id]).is_err(), "spent");
+
+    let withdrawn = issue(&["pair", "browser", "--app", "echo"]);
+    assert_eq!(
+        command(&dir.0, &["withdraw", &withdrawn.id()]).unwrap(),
+        format!("withdrew the ticket {}\n", withdrawn.id())
+    );
+    assert_eq!(
+        command(&dir.0, &["ticket", &withdrawn.id()]).unwrap(),
+        "gone\n"
+    );
+    let late = Node::builder().relays(Relays::None).bind().await.unwrap();
+    late.pair(&withdrawn)
+        .await
+        .expect_err("a withdrawn ticket pairs nothing");
+
+    let back_end = ticket(&dir.0, "back-end");
+    assert_eq!(
+        command(&dir.0, &["ticket", &back_end.id()]).unwrap(),
+        "live\n"
+    );
+    command(&dir.0, &["withdraw", &back_end.id()]).unwrap();
+    assert_eq!(
+        command(&dir.0, &["ticket", &back_end.id()]).unwrap(),
+        "gone\n"
+    );
+    assert_eq!(command(&dir.0, &["ticket", "nothing"]).unwrap(), "gone\n");
+
+    phone.shutdown().await;
+    late.shutdown().await;
+}

@@ -11,6 +11,7 @@ readme = "../../README.md"
 
 [dependencies]
 iroh.workspace = true
+blake3.workspace = true
 tokio.workspace = true
 ciborium.workspace = true
 data-encoding.workspace = true

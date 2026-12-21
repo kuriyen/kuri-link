@@ -62,6 +62,12 @@ published, so an app with a Flutter front end depends on a tag.
   `pair browser --origin ORIGIN` binds the device, and a setup page's ticket
   must. Since `iroh-relay` does not pass the origin on, `--relay-access`
   never carries a bound device.
+- **A ticket has a name.** `Ticket::id` hashes the token into 32 hex
+  digits that pair nothing. `Pairing::ticket` says by that name whether a
+  ticket is live, which key redeemed it (remembered for a day, in memory),
+  or that it is gone, and `Pairing::withdraw` withdraws it. On the gateway,
+  `ticket NAME` and `withdraw NAME`, and `pair` prints the name beside the
+  ticket.
 - **A paired device's scope can change in place.** `PeerSet::rescope`
   gives a device already paired another scope, keeps what it is paired as,
   and refuses a key not paired rather than pair it. On the gateway,
