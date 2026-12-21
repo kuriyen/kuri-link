@@ -6,7 +6,7 @@ on:
 
 jobs:
   noreply:
-    runs-on: linux-docker
+    runs-on: linux-rust
     steps:
       - uses: actions/checkout@v4
         with:
