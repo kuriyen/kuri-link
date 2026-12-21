@@ -29,7 +29,7 @@ use crate::gateway::GATEWAY_APP;
 use crate::hooks::{AuthRequest, Authorizer, Caller, Denied, Origin};
 use crate::node::{CallError, Error, Node, Relays};
 use crate::peers::PeerSet;
-use crate::peers::{not_paired, PairedAs, Person, Role, Scope};
+use crate::peers::{not_paired, PairedAs, Person, Role, Scope, WebOrigin};
 use crate::service::{AppError, Service};
 use crate::BoxFuture;
 
@@ -416,6 +416,23 @@ impl Pairing {
             .any(|ticket| ticket.live() && ticket.temporary == Some(*key))
     }
 
+    /// Whether a relay may carry `key` on a connection whose `Origin` header
+    /// said `origin`, or that had none: a paired peer reached from there
+    /// (see [`PeerSet::relays`]), or the temporary key of a ticket still live
+    /// for a device that would be. A ticket from before roles pairs a device
+    /// that may live in any web page.
+    pub fn relays(&self, key: &PeerId, origin: Option<&str>) -> bool {
+        self.peers.relays(key, origin)
+            || self.tokens().values().any(|ticket| {
+                ticket.live()
+                    && ticket.temporary == Some(*key)
+                    && match &ticket.pairs {
+                        Pairs::As(paired) => paired.reached_from(origin),
+                        Pairs::Kept(_) => true,
+                    }
+            })
+    }
+
     /// Withdraws `ticket`. Returns whether it could still have been redeemed.
     pub fn revoke(&self, ticket: &Ticket) -> bool {
         let removed = self.tokens().remove(&ticket.token);
@@ -536,10 +553,15 @@ fn pairs_entries(ticket: &Outstanding) -> Vec<(Value, Value)> {
             .iter()
             .map(|p| (text("person"), text(p.as_str())))
             .collect(),
-        Pairs::As(PairedAs::Device { role, person }) => person
+        Pairs::As(PairedAs::Device {
+            role,
+            person,
+            origin,
+        }) => person
             .iter()
             .map(|p| (text("person"), text(p.as_str())))
             .chain([(text("role"), text(role.as_str()))])
+            .chain(origin.iter().map(|o| (text("origin"), text(o.as_str()))))
             .collect(),
         Pairs::As(PairedAs::Service(name)) => vec![(text("service"), text(name.as_str()))],
     }
@@ -603,11 +625,21 @@ fn claimed_scope(claims: &Value) -> Result<Option<(Scope, Pairs)>, AppError> {
     let role = one("role")?
         .map(|r| r.parse::<Role>().map_err(|_| malformed()))
         .transpose()?;
-    let pairs = match (one("service")?, role) {
-        (Some(service), None) if person.is_none() => Pairs::As(PairedAs::Service(name(service)?)),
-        (Some(_), _) => return Err(malformed()),
-        (None, Some(role)) => Pairs::As(PairedAs::Device { role, person }),
-        (None, None) => Pairs::Kept(person),
+    let origin = one("origin")?
+        .map(|o| WebOrigin::new(o).map_err(|_| malformed()))
+        .transpose()?;
+    let pairs = match (one("service")?, role, origin) {
+        (Some(service), None, None) if person.is_none() => {
+            Pairs::As(PairedAs::Service(name(service)?))
+        }
+        (Some(_), _, _) => return Err(malformed()),
+        (None, Some(role), origin) => Pairs::As(PairedAs::Device {
+            role,
+            person,
+            origin,
+        }),
+        (None, None, None) => Pairs::Kept(person),
+        (None, None, Some(_)) => return Err(malformed()),
     };
     Ok(Some((scope, pairs)))
 }
@@ -853,10 +885,10 @@ mod tests {
             claimed_scope(&device).unwrap(),
             Some((
                 Scope::all(),
-                Pairs::As(PairedAs::Device {
-                    role: Role::Setup,
-                    person: Some(Person::new("ana").unwrap())
-                })
+                Pairs::As(PairedAs::device(
+                    Role::Setup,
+                    Some(Person::new("ana").unwrap())
+                ))
             ))
         );
         let service = Value::Map(vec![
@@ -1164,6 +1196,62 @@ mod tests {
         )
         .expect("a signature over the documented message pairs");
         assert!(pairing.peers().contains(&long.public()));
+    }
+
+    #[test]
+    fn a_tickets_origin_reaches_the_relay_and_the_device() {
+        let pairing = Pairing::new(PeerSet::new());
+        let setup = PairedAs::Device {
+            role: Role::Setup,
+            person: Some(Person::new("ana").unwrap()),
+            origin: Some(WebOrigin::new("https://setup.example").unwrap()),
+        };
+        let ticket = pairing.issue_with_key_as(
+            PeerAddr::new(issuer()),
+            Duration::from_secs(60),
+            Scope::all(),
+            setup.clone(),
+        );
+        let temporary = ticket.key.as_ref().unwrap().public();
+        // The relay carries the temporary key from the setup page alone.
+        assert!(pairing.relays(&temporary, Some("https://setup.example")));
+        assert!(!pairing.relays(&temporary, Some("https://evil.example")));
+        assert!(!pairing.relays(&temporary, None));
+        // And the door hands the origin on, to be kept with the device.
+        let outstanding = pairing.tokens().get(&ticket.token).cloned().unwrap();
+        assert_eq!(
+            claimed_scope(&scope_claims(&outstanding)).unwrap(),
+            Some((Scope::all(), Pairs::As(setup)))
+        );
+        // A ticket for an app is carried natively alone; one from before
+        // roles, from anywhere.
+        let app = pairing.issue_with_key_as(
+            PeerAddr::new(issuer()),
+            Duration::from_secs(60),
+            Scope::all(),
+            PairedAs::device(Role::App, None),
+        );
+        let app = app.key.unwrap().public();
+        assert!(pairing.relays(&app, None));
+        assert!(!pairing.relays(&app, Some("https://setup.example")));
+        let old = pairing.issue_with_key(PeerAddr::new(issuer()), Duration::from_secs(60));
+        let old = old.key.unwrap().public();
+        assert!(pairing.relays(&old, None) && pairing.relays(&old, Some("null")));
+        pairing.revoke_all();
+        assert!(!pairing.relays(&temporary, Some("https://setup.example")));
+
+        let text = |s: &str| Value::Text(s.into());
+        let origin_alone = Value::Map(vec![
+            (text("scope"), Value::Null),
+            (text("origin"), text("https://setup.example")),
+        ]);
+        assert!(claimed_scope(&origin_alone).is_err());
+        let unread = Value::Map(vec![
+            (text("scope"), Value::Null),
+            (text("role"), text("setup")),
+            (text("origin"), text("setup.example")),
+        ]);
+        assert!(claimed_scope(&unread).is_err());
     }
 
     #[test]

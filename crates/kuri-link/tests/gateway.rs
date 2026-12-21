@@ -254,10 +254,7 @@ async fn a_back_end_hears_each_devices_role_and_each_services_name() {
     let home = gateway_node(&gateway, &phones, NodeKey::generate()).await;
     let library = paired_back_end(&gateway, &home, NodeKey::generate(), "library").await;
     let ana = Person::new("ana").unwrap();
-    let as_device = |role| PairedAs::Device {
-        role,
-        person: Some(ana.clone()),
-    };
+    let as_device = |role| PairedAs::device(role, Some(ana.clone()));
 
     let hers = phone().await;
     let ticket = phones.issue_as(

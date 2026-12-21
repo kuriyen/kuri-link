@@ -524,6 +524,19 @@ back end reads it with `caller.role()`. What each role may use is the back
 end's to say. A device's role never changes: a ticket for another role is
 refused, and spent; unpair the device and pair it anew.
 
+**A device in a web page can be bound to the page's origin.** Pair it as a
+`PairedAs::Device` with an `origin` (a `WebOrigin`, such as
+`https://setup.example`), or on the gateway with `pair browser --origin
+ORIGIN`. A relay that knows each connection's `Origin` header asks
+`Pairing::relays(key, origin)`, which carries the ticket's temporary key and
+the device only from a browser on that origin; a ticket opened on another
+page pairs nothing that can reach the back end. A device bound to no origin
+is carried only from a native client, which sends no `Origin`, except a
+`page` or `preview` device, which may live in any page. An `app` device is
+never bound to one, and a service's client is carried only natively. The
+gateway refuses a setup page's ticket that names no origin. In a peers file
+the origin is the word `@origin:ORIGIN`.
+
 **A service's own client is paired as the service.** A back end that calls
 other back ends through the gateway pairs a client key with a ticket from
 `PairedAs::Service(NAME)`, or the gateway's `pair service NAME`. Its
@@ -626,7 +639,9 @@ url = "http://127.0.0.1:3341/"
 
 The relay then carries the gateway, and the phones and back ends paired with
 it, and no one else. Pairing or unpairing a device needs no change to the
-relay's config.
+relay's config. `iroh-relay` does not pass on a connection's `Origin`, so
+the gateway answers for every key as a native client's: a device bound to a
+web page's origin is never carried this way.
 
 The relay sees only a key, never a ticket, so it does not carry a phone that
 is not paired yet. A phone therefore pairs over the home network, where it

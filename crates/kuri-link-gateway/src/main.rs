@@ -4,7 +4,7 @@
 //! ```text
 //! kuri-link-gateway [--dir DIR] [--port PORT] [--bind ADDR] [--relay URL]...
 //!                   [--port-mapping] [--local-discovery] [--relay-access ADDR]
-//! kuri-link-gateway [--dir DIR] pair phone|browser (--app APP[/METHOD]]... | --all-apps) [--person NAME [--adult | --owner]] [--role ROLE]
+//! kuri-link-gateway [--dir DIR] pair phone|browser (--app APP[/METHOD]]... | --all-apps) [--person NAME [--adult | --owner]] [--role ROLE] [--origin ORIGIN]
 //! kuri-link-gateway [--dir DIR] pair service NAME (--app APP[/METHOD]]... | --all-apps)
 //! kuri-link-gateway [--dir DIR] pair back-end
 //! kuri-link-gateway [--dir DIR] household [set NUMBER WORD...]
@@ -49,6 +49,9 @@
 //! device connects to it: an unpaired one keeps a connection it already has
 //! until it next connects, and the gateway refuses its requests meanwhile.
 //! ADDR is a loopback address, because the check carries no secret.
+//! `iroh-relay` does not tell the gateway a connection's origin, so the
+//! gateway takes every key it asks about as a native client's, and a device
+//! bound to a web page's origin (`--origin`, below) is never carried by it.
 //!
 //! `pair phone` asks the running gateway for a ticket a phone redeems, and
 //! `pair back-end` for one a back end redeems; each pairs one device within
@@ -95,6 +98,17 @@
 //! ticket for another role is refused, and the ticket is spent. Unpair it,
 //! and pair it again, to give it another. In the phones file the role is
 //! the word `@role:ROLE`.
+//!
+//! `--origin ORIGIN`, with `pair browser`, binds the device to the web page
+//! it lives in, such as `https://setup.example`: a relay that tells the
+//! gateway each connection's origin carries the ticket's temporary key and
+//! the device only from a browser on that origin, so the ticket opened on
+//! any other page pairs nothing that can reach the gateway. A setup page's
+//! ticket must name its origin. A device bound to none is carried only from
+//! a native client, which names no origin, except a `page` or `preview`
+//! one, which may live in any page; an `app` is never bound to one. A
+//! device's origin never changes, as its role never does. In the phones
+//! file it is the word `@origin:ORIGIN`.
 //!
 //! `pair service NAME` asks for a ticket that pairs a back end's own client:
 //! the key a service calls other services with, as a phone would, through
@@ -154,7 +168,7 @@ use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::rt::{TokioIo, TokioTimer};
 use kuri_link::{
     Gateway, Given, Household, Member, Node, PairedAs, Pairing, PeerAddr, PeerId, PeerSet, Person,
-    Reach, RelayUrl, Relays, Role, Scope, Source,
+    Reach, RelayUrl, Relays, Role, Scope, Source, WebOrigin,
 };
 use qrcode::render::unicode::Dense1x2;
 use qrcode::QrCode;
@@ -185,7 +199,7 @@ const USAGE: &str = "usage: kuri-link-gateway [--dir DIR] [--port PORT] [--bind 
                      [--relay-access ADDR]\n       \
                      kuri-link-gateway [--dir DIR] pair phone|browser \
                      (--app APP[/METHOD]... | --all-apps) [--person NAME [--adult | --owner]] \
-                     [--role ROLE] | \
+                     [--role ROLE] [--origin ORIGIN] | \
                      pair service NAME (--app APP[/METHOD]... | --all-apps) | pair back-end | \
                      household [set NUMBER WORD...] | status | unpair KEY";
 
@@ -217,6 +231,7 @@ async fn run() -> Result<(), String> {
     let mut person = None;
     let mut role = None;
     let mut member = None;
+    let mut origin = None;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         // After `household`, words are taken as they are, flags first,
@@ -243,6 +258,10 @@ async fn run() -> Result<(), String> {
             }
             "--adult" => member = Some("--adult"),
             "--owner" => member = Some("--owner"),
+            "--origin" if origin.is_some() => return Err("--origin names one origin".into()),
+            "--origin" => {
+                origin = Some(WebOrigin::new(&value()?).map_err(|e| format!("--origin: {e}"))?)
+            }
             "--role" if role.is_some() => return Err("--role names one role".into()),
             "--role" => {
                 role = Some(
@@ -299,6 +318,9 @@ async fn run() -> Result<(), String> {
             "--role goes with pair phone or pair browser; a service's role is its own".into(),
         );
     }
+    if origin.is_some() && words.as_slice() != ["pair", "browser"] {
+        return Err("--origin goes with pair browser: a phone's app is never a web page".into());
+    }
     if let ["pair", "service", name] = words.as_slice() {
         Person::new(*name).map_err(|_| {
             format!("{name:?} is not a service's name: 1 to 64 bytes of a-z, 0-9 and -")
@@ -341,6 +363,10 @@ async fn run() -> Result<(), String> {
             if let Some(role) = role {
                 line.push_str(" --role ");
                 line.push_str(role.as_str());
+            }
+            if let Some(origin) = &origin {
+                line.push_str(" --origin ");
+                line.push_str(origin.as_str());
             }
             if let Some(member) = member {
                 line.push(' ');
@@ -611,6 +637,31 @@ impl Home {
         match words.as_slice() {
             ["pair", device @ ("phone" | "browser"), rest @ ..] => {
                 let (scope, paired, member) = grant_of(rest, None)?;
+                match (&paired, *device) {
+                    (
+                        PairedAs::Device {
+                            origin: Some(_), ..
+                        },
+                        "phone",
+                    ) => {
+                        return Err("--origin goes with pair browser: a phone's app is never \
+                                    a web page"
+                            .into())
+                    }
+                    (
+                        PairedAs::Device {
+                            role: Role::Setup,
+                            origin: None,
+                            ..
+                        },
+                        "browser",
+                    ) => {
+                        return Err("a setup page's ticket names the page's origin, \
+                                    --origin ORIGIN, so it pairs nothing opened anywhere else"
+                            .into())
+                    }
+                    _ => {}
+                }
                 self.household_for(&paired, member)?;
                 tracing::info!(%scope, ?paired, "issued a ticket for a {device}");
                 let ticket = if *device == "phone" {
@@ -762,9 +813,13 @@ impl Home {
             let what = match peers.paired_as(&peer) {
                 Some(PairedAs::Device {
                     role,
-                    person: Some(person),
-                }) => format!("{person}'s {role}"),
-                Some(PairedAs::Device { role, person: None }) => format!("no one's {role}"),
+                    person,
+                    origin,
+                }) => {
+                    let whose = person.map_or("no one".to_owned(), |p| p.to_string());
+                    let at = origin.map_or(String::new(), |o| format!(" at {o}"));
+                    format!("{whose}'s {role}{at}")
+                }
                 Some(PairedAs::Service(name)) => format!("the service {name}"),
                 None => continue,
             };
@@ -792,6 +847,7 @@ fn grant_of(
     let mut all_apps = false;
     let mut person = None;
     let mut role = None;
+    let mut origin = None;
     let mut member = None;
     let mut words = words.iter();
     while let Some(word) = words.next() {
@@ -815,6 +871,9 @@ fn grant_of(
             ("--role", Some(name)) if role.is_none() && service.is_none() => {
                 role = Some(name.parse::<Role>().map_err(|e| e.to_string())?)
             }
+            ("--origin", Some(text)) if origin.is_none() && service.is_none() => {
+                origin = Some(WebOrigin::new(text).map_err(|e| e.to_string())?)
+            }
             _ => return Err(format!("unexpected {word:?} after pair")),
         }
     }
@@ -829,14 +888,18 @@ fn grant_of(
         None => PairedAs::Device {
             role: role.unwrap_or(Role::Preview),
             person,
+            origin,
         },
     };
+    paired.check().map_err(|e| e.to_string())?;
     Ok((scope, paired, member))
 }
 
 /// Whom the home's relay may carry: the gateway, the phones and back ends
 /// paired with it at the moment it asks, and the temporary key of a browser
-/// ticket still live.
+/// ticket still live; each only from where it lives (see
+/// [`PairedAs::reached_from`]). The gateway and the back ends are native, so
+/// never carried on a connection that names a web page's origin.
 #[derive(Clone)]
 struct Carried {
     gateway: PeerId,
@@ -845,11 +908,9 @@ struct Carried {
 }
 
 impl Carried {
-    fn admits(&self, key: &PeerId) -> bool {
-        *key == self.gateway
-            || self.phones.peers().contains(key)
-            || self.phones.carries(key)
-            || self.back_ends.contains(key)
+    fn admits(&self, key: &PeerId, origin: Option<&str>) -> bool {
+        let native = origin.is_none() && (*key == self.gateway || self.back_ends.contains(key));
+        native || self.phones.relays(key, origin)
     }
 
     /// Answers the access checks of an `iroh-relay` whose `access.http.url`
@@ -898,7 +959,10 @@ impl Carried {
             .and_then(|value| value.to_str().ok())
             .and_then(|value| value.parse::<PeerId>().ok());
         match key {
-            Some(key) if self.admits(&key) => reply(StatusCode::OK, true),
+            // `iroh-relay` does not pass on the connection's `Origin`, so
+            // every key is taken as a native client's: a device bound to a
+            // web page's origin is never carried this way.
+            Some(key) if self.admits(&key, None) => reply(StatusCode::OK, true),
             Some(key) => {
                 tracing::debug!(key = %key.fmt_short(), "the relay may not carry this key");
                 reply(StatusCode::OK, false)
@@ -970,7 +1034,7 @@ fn qr(text: &str) -> String {
 #[cfg(test)]
 mod grant_tests {
     use super::grant_of;
-    use kuri_link::{PairedAs, Person, Role};
+    use kuri_link::{PairedAs, Person, Role, WebOrigin};
 
     #[test]
     fn a_pair_line_grants_only_what_it_names() {
@@ -980,19 +1044,44 @@ mod grant_tests {
         assert_eq!(paired, PairedAs::preview());
         let (scope, paired, _) = grant_of(&["--all-apps", "--person", "ana"], None).unwrap();
         assert_eq!(scope.to_string(), "all apps");
-        let preview = PairedAs::Device {
-            role: Role::Preview,
-            person: ana(),
-        };
+        let preview = PairedAs::device(Role::Preview, ana());
         assert_eq!(paired, preview);
         let (_, paired, member) =
             grant_of(&["--all-apps", "--person", "ana", "--role", "setup"], None).unwrap();
-        let setup = PairedAs::Device {
-            role: Role::Setup,
-            person: ana(),
-        };
+        let setup = PairedAs::device(Role::Setup, ana());
         assert_eq!(paired, setup);
         assert_eq!(member, None);
+        let (_, paired, _) = grant_of(
+            &[
+                "--all-apps",
+                "--role",
+                "setup",
+                "--origin",
+                "HTTPS://Setup.Example/",
+            ],
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            paired,
+            PairedAs::Device {
+                role: Role::Setup,
+                person: None,
+                origin: Some(WebOrigin::new("https://setup.example").unwrap()),
+            }
+        );
+        let bound_app = [
+            "--all-apps",
+            "--role",
+            "app",
+            "--origin",
+            "https://a.example",
+        ];
+        assert!(
+            grant_of(&bound_app, None).is_err(),
+            "an app is never a page"
+        );
+        assert!(grant_of(&["--all-apps", "--origin", "setup.example"], None).is_err());
         let (_, _, member) = grant_of(&["--all-apps", "--person", "ana", "--owner"], None).unwrap();
         assert_eq!(member, Some(kuri_link::Member::OWNER));
         assert!(grant_of(&["--all-apps", "--adult", "--owner"], None).is_err());
@@ -1013,6 +1102,7 @@ mod grant_tests {
             &["--app", "dot", "--person", "ana"][..],
             &["--app", "dot", "--role", "app"][..],
             &["--app", "dot", "--owner"][..],
+            &["--app", "dot", "--origin", "https://setup.example"][..],
             &[][..],
         ] {
             assert!(grant_of(words, Some(setup.clone())).is_err(), "{words:?}");

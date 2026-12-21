@@ -437,7 +437,7 @@ async fn roles_and_services_reach_the_back_end() {
     let dir = Scratch::new();
     let (gateway, _) = start(&dir.0);
 
-    let refused: [&[&str]; 7] = [
+    let refused: [&[&str]; 11] = [
         &["pair", "phone", "--app", "echo", "--role", "owner"],
         &["pair", "phone", "--app", "echo", "--role", "service"],
         &[
@@ -448,6 +448,36 @@ async fn roles_and_services_reach_the_back_end() {
         &["pair", "service", "setup"],
         &[
             "pair", "service", "setup", "--app", "echo", "--person", "ana",
+        ],
+        // A setup page's ticket names the page's origin; nothing else that
+        // is not a web page has one.
+        &["pair", "browser", "--app", "echo", "--role", "setup"],
+        &[
+            "pair",
+            "phone",
+            "--app",
+            "echo",
+            "--origin",
+            "https://a.example",
+        ],
+        &[
+            "pair",
+            "browser",
+            "--app",
+            "echo",
+            "--role",
+            "app",
+            "--origin",
+            "https://a.example",
+        ],
+        &[
+            "pair",
+            "service",
+            "setup",
+            "--app",
+            "echo",
+            "--origin",
+            "https://a.example",
         ],
     ];
     for args in refused {
@@ -530,7 +560,16 @@ async fn roles_and_services_reach_the_back_end() {
     // A browser's ticket carries its role through the temporary key, and
     // refuses another role the same way.
     let setup_page = paired(&[
-        "pair", "browser", "--app", "echo", "--person", "ana", "--role", "setup",
+        "pair",
+        "browser",
+        "--app",
+        "echo",
+        "--person",
+        "ana",
+        "--role",
+        "setup",
+        "--origin",
+        "https://setup.example",
     ]);
     let browser = Node::builder().relays(Relays::None).bind().await.unwrap();
     browser
@@ -553,7 +592,10 @@ async fn roles_and_services_reach_the_back_end() {
     let lines = [
         format!("{} ana's app, may use only echo", phone.id()),
         format!("{} the service setup, may use only echo", setup.id()),
-        format!("{} ana's setup, may use only echo", browser.id()),
+        format!(
+            "{} ana's setup at https://setup.example, may use only echo",
+            browser.id()
+        ),
     ];
     let status = command(&dir.0, &["status"]).unwrap();
     assert!(lines.iter().all(|l| status.contains(l)), "{status}");
@@ -1014,7 +1056,35 @@ async fn the_relay_carries_a_browser_tickets_temporary_key_until_it_is_redeemed(
         "listed among the phones"
     );
 
+    // `iroh-relay` does not say a connection's origin, so a device bound
+    // to a web page's origin, and its ticket's temporary key, are never
+    // carried through it.
+    let bound: Ticket = command(
+        &dir.0,
+        &[
+            "pair",
+            "browser",
+            "--all-apps",
+            "--role",
+            "setup",
+            "--origin",
+            "https://setup.example",
+        ],
+    )
+    .unwrap()
+    .trim()
+    .parse()
+    .unwrap();
+    let bound_temporary = bound.key.clone().unwrap().public().to_string();
+    assert!(!carries(&at, &bound_temporary));
+    let page = Node::builder().relays(Relays::None).bind().await.unwrap();
+    page.pair(&bound)
+        .await
+        .expect("pairs, not through the relay");
+    assert!(!carries(&at, &page.id().to_string()));
+
     browser.shutdown().await;
+    page.shutdown().await;
 }
 
 #[test]

@@ -51,6 +51,17 @@ published, so an app with a Flutter front end depends on a tag.
   person, until setup has given it again, while services' clients are served
   at once. A removed name is never given again, nor dropped from a later
   copy, and a ticket issued for it before the removal pairs no one.
+- **A device in a web page can be bound to the page's origin.**
+  `PairedAs::Device` gains `origin`, a `WebOrigin` (`PairedAs::device` makes
+  one bound to none). `PeerSet::relays` and `Pairing::relays` say whether a
+  relay may carry a key on a connection with a given `Origin` header, or
+  none: a bound device and its ticket's temporary key only from that origin;
+  an unbound one only natively, except `page` and `preview`; a service's
+  client only natively. An `app` is never bound. The origin never changes,
+  and the peers file keeps it as `@origin:ORIGIN`. On the gateway,
+  `pair browser --origin ORIGIN` binds the device, and a setup page's ticket
+  must. Since `iroh-relay` does not pass the origin on, `--relay-access`
+  never carries a bound device.
 - **Breaking, gateway program:** `pair phone` and `pair browser` name what
   the device may use, with `--app APP[/METHOD]` or with `--all-apps` for
   every app behind the gateway. Leaving both out, which used to grant every

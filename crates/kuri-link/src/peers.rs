@@ -256,13 +256,111 @@ impl FromStr for Role {
     }
 }
 
+/// A web page's origin, as a browser names it in the `Origin` header of
+/// every connection it makes: `http://` or `https://` and a host, with a
+/// port only when it is not the scheme's own. Read ignoring case, with the
+/// scheme's own port and one trailing `/` dropped, so
+/// `HTTPS://Setup.Example:443/` is `https://setup.example`.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct WebOrigin(String);
+
+/// Text that is not a [`WebOrigin`].
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("{0:?} is not a web origin: http:// or https://, a host, perhaps a port, and no path")]
+pub struct WebOriginError(String);
+
+impl WebOrigin {
+    pub fn new(text: &str) -> Result<WebOrigin, WebOriginError> {
+        let bad = || WebOriginError(text.to_owned());
+        let lower = text.to_ascii_lowercase();
+        let (scheme, rest) = lower.split_once("://").ok_or_else(bad)?;
+        let own_port = match scheme {
+            "http" => "80",
+            "https" => "443",
+            _ => return Err(bad()),
+        };
+        let rest = rest.strip_suffix('/').unwrap_or(rest);
+        let (host, port) = match rest.strip_prefix('[') {
+            // An IPv6 address, in brackets.
+            Some(v6) => {
+                let (address, after) = v6.split_once(']').ok_or_else(bad)?;
+                address.parse::<std::net::Ipv6Addr>().map_err(|_| bad())?;
+                let port = match after {
+                    "" => None,
+                    after => Some(after.strip_prefix(':').ok_or_else(bad)?),
+                };
+                (&rest[..address.len() + 2], port)
+            }
+            None => {
+                let (host, port) = match rest.rsplit_once(':') {
+                    Some((host, port)) => (host, Some(port)),
+                    None => (rest, None),
+                };
+                let fits = !host.is_empty()
+                    && host.len() <= 253
+                    && host.bytes().all(|b| {
+                        b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'.' || b == b'-'
+                    });
+                if !fits {
+                    return Err(bad());
+                }
+                (host, port)
+            }
+        };
+        let port = match port {
+            None => None,
+            Some(port) => {
+                if port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) {
+                    return Err(bad());
+                }
+                let number = port.parse::<u16>().map_err(|_| bad())?;
+                if number == 0 {
+                    return Err(bad());
+                }
+                let number = number.to_string();
+                (number != own_port).then_some(number)
+            }
+        };
+        Ok(WebOrigin(match port {
+            Some(port) => format!("{scheme}://{host}:{port}"),
+            None => format!("{scheme}://{host}"),
+        }))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for WebOrigin {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl FromStr for WebOrigin {
+    type Err = WebOriginError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        WebOrigin::new(s)
+    }
+}
+
 /// What a paired key is paired as.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum PairedAs {
     /// A device with a role, and the person it is for if it is anyone's.
     /// Its requests claim `{"person": NAME, "role": ROLE}`, without
     /// `person` when it is no one's.
-    Device { role: Role, person: Option<Person> },
+    ///
+    /// A device may be bound to the origin of the web page it lives in: a
+    /// relay then carries its key only from a browser on that origin (see
+    /// [`PairedAs::reached_from`]). An [`Role::App`] device never is.
+    Device {
+        role: Role,
+        person: Option<Person>,
+        origin: Option<WebOrigin>,
+    },
     /// A back end's client pairing, by the service's name, which follows
     /// [`Person`]'s rule. Its requests claim
     /// `{"service": NAME, "role": "service"}` and name no person.
@@ -275,6 +373,16 @@ impl PairedAs {
         PairedAs::Device {
             role: Role::Preview,
             person: None,
+            origin: None,
+        }
+    }
+
+    /// A device with `role`, `person`'s if named, bound to no origin.
+    pub const fn device(role: Role, person: Option<Person>) -> PairedAs {
+        PairedAs::Device {
+            role,
+            person,
+            origin: None,
         }
     }
 
@@ -290,7 +398,7 @@ impl PairedAs {
     pub fn claims(&self) -> Value {
         let text = |s: &str| Value::Text(s.into());
         match self {
-            PairedAs::Device { role, person } => {
+            PairedAs::Device { role, person, .. } => {
                 let mut claims = Vec::with_capacity(2);
                 if let Some(person) = person {
                     claims.push((text("person"), text(person.as_str())));
@@ -306,15 +414,73 @@ impl PairedAs {
     }
 
     /// Whether a key paired as `self` may be paired again as `next`: as the
-    /// same service, or as a device with the same role.
+    /// same service, or as a device with the same role and origin.
     fn same_kind(&self, next: &PairedAs) -> bool {
         match (self, next) {
-            (PairedAs::Device { role: a, .. }, PairedAs::Device { role: b, .. }) => a == b,
+            (
+                PairedAs::Device {
+                    role: a,
+                    origin: a_origin,
+                    ..
+                },
+                PairedAs::Device {
+                    role: b,
+                    origin: b_origin,
+                    ..
+                },
+            ) => a == b && a_origin == b_origin,
             (PairedAs::Service(a), PairedAs::Service(b)) => a == b,
             _ => false,
         }
     }
+
+    /// Refuses what no key is paired as: an app bound to a web origin. An
+    /// app is the native one; its key never lives in a web page.
+    pub fn check(&self) -> Result<(), PairedAsError> {
+        match self {
+            PairedAs::Device {
+                role: Role::App,
+                origin: Some(origin),
+                ..
+            } => Err(PairedAsError(format!(
+                "an app's key never lives in a web page, so is never bound to {origin}"
+            ))),
+            _ => Ok(()),
+        }
+    }
+
+    /// Whether a relay may carry a key paired as this on a connection whose
+    /// `Origin` header said `origin`, or that had none, as a native client's
+    /// has none.
+    ///
+    /// A device bound to an origin is carried only from that origin. One
+    /// bound to none is carried only with no `Origin`, except a `page` or
+    /// `preview` device, which may live in any web page. A service's client
+    /// is carried only with no `Origin`. An `Origin` that does not read,
+    /// such as a sandboxed page's `null`, is a browser's and matches no
+    /// origin.
+    pub fn reached_from(&self, origin: Option<&str>) -> bool {
+        let said = origin.map(WebOrigin::new);
+        match self {
+            PairedAs::Service(_) => said.is_none(),
+            PairedAs::Device {
+                role,
+                origin: bound,
+                ..
+            } => match (bound, said) {
+                (Some(bound), Some(Ok(said))) => *bound == said,
+                (Some(_), _) => false,
+                (None, None) => true,
+                (None, Some(_)) => matches!(role, Role::Page | Role::Preview),
+            },
+        }
+    }
 }
+
+/// What no key is paired as (see [`PairedAs::check`]).
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("{0}")]
+pub struct PairedAsError(String);
 
 /// Whose a paired key is: a person's name in this home, `1` to
 /// [`MAX_PERSON`] bytes of lower-case ASCII letters, digits and `-`.
@@ -452,6 +618,19 @@ impl PeerSet {
                 .is_some_and(|scope| scope.allows(app, method))
     }
 
+    /// Whether a relay may carry `peer` on a connection whose `Origin`
+    /// header said `origin`, or that had none: whether it is admitted, and
+    /// reached from there as [`PairedAs::reached_from`] says.
+    pub fn relays(&self, peer: &PeerId, origin: Option<&str>) -> bool {
+        let inner = self.read();
+        inner.peers.contains_key(peer)
+            && inner
+                .holders
+                .get(peer)
+                .unwrap_or(&PairedAs::preview())
+                .reached_from(origin)
+    }
+
     /// The peers, in a stable order.
     pub fn peers(&self) -> Vec<PeerId> {
         self.read().peers.keys().copied().collect()
@@ -529,13 +708,18 @@ impl PeerSet {
         person: Option<Person>,
     ) -> io::Result<bool> {
         self.insert_with(peer, scope, |old| match (old, person) {
-            (None, person) => Ok(PairedAs::Device {
-                role: Role::Preview,
+            (None, person) => Ok(PairedAs::device(Role::Preview, person)),
+            (
+                Some(PairedAs::Device {
+                    role,
+                    person: had,
+                    origin,
+                }),
                 person,
-            }),
-            (Some(PairedAs::Device { role, person: had }), person) => Ok(PairedAs::Device {
+            ) => Ok(PairedAs::Device {
                 role: *role,
                 person: person.or_else(|| had.clone()),
+                origin: origin.clone(),
             }),
             (Some(service @ PairedAs::Service(_)), None) => Ok(service.clone()),
             (Some(PairedAs::Service(name)), Some(_)) => Err(invalid_input(format!(
@@ -563,12 +747,18 @@ impl PeerSet {
                 describe(old),
                 describe(&next)
             ))),
-            (Some(PairedAs::Device { person: had, .. }), PairedAs::Device { role, person }) => {
-                Ok(PairedAs::Device {
+            (
+                Some(PairedAs::Device { person: had, .. }),
+                PairedAs::Device {
                     role,
-                    person: person.or_else(|| had.clone()),
-                })
-            }
+                    person,
+                    origin,
+                },
+            ) => Ok(PairedAs::Device {
+                role,
+                person: person.or_else(|| had.clone()),
+                origin,
+            }),
             (Some(_), next) => Ok(next),
         })
     }
@@ -587,6 +777,9 @@ impl PeerSet {
             .then(|| inner.holders.get(&peer).cloned())
             .flatten();
         let new_holder = next(old_holder.as_ref())?;
+        new_holder
+            .check()
+            .map_err(|e| invalid_input(e.to_string()))?;
         if let (Some(household), Some(person)) = (&self.household, new_holder.person()) {
             if let Some(why) = household.refuses(person) {
                 return Err(io::Error::new(io::ErrorKind::PermissionDenied, why));
@@ -719,6 +912,11 @@ fn invalid_input(why: String) -> io::Error {
 /// What a key is paired as, for people.
 fn describe(paired: &PairedAs) -> String {
     match paired {
+        PairedAs::Device {
+            role,
+            origin: Some(origin),
+            ..
+        } => format!("a device with the role {role} at {origin}"),
         PairedAs::Device { role, .. } => format!("a device with the role {role}"),
         PairedAs::Service(name) => format!("the service {name}"),
     }
@@ -777,13 +975,20 @@ impl Inner {
                 text.push_str(rule);
             }
             match self.holders.get(peer).unwrap_or(&PairedAs::preview()) {
-                PairedAs::Device { role, person } => {
+                PairedAs::Device {
+                    role,
+                    person,
+                    origin,
+                } => {
                     if let Some(person) = person {
                         text.push(' ');
                         text.push(PERSON_MARK);
                         text.push_str(person.as_str());
                     }
                     text.push_str(&format!(" {PERSON_MARK}{ROLE_WORD}{role}"));
+                    if let Some(origin) = origin {
+                        text.push_str(&format!(" {PERSON_MARK}{ORIGIN_WORD}{origin}"));
+                    }
                 }
                 PairedAs::Service(name) => {
                     text.push_str(&format!(" {PERSON_MARK}{SERVICE_WORD}{name}"));
@@ -802,10 +1007,13 @@ type Parsed = (BTreeMap<PeerId, Scope>, BTreeMap<PeerId, PairedAs>);
 const ROLE_WORD: &str = "role:";
 /// What starts a service's name after the `@` in a peers file.
 const SERVICE_WORD: &str = "service:";
+/// What starts a device's web origin after the `@` in a peers file.
+const ORIGIN_WORD: &str = "origin:";
 
 /// A peers file: each line a key, its rules, and words starting with `@`,
 /// which may stand anywhere after the key: at most one `@NAME` and one
-/// `@role:ROLE` for a device, or one `@service:NAME` alone. A device with
+/// `@role:ROLE` and one `@origin:ORIGIN` for a device, or one
+/// `@service:NAME` alone. A device with
 /// no role is a [`Role::Preview`] one, as a file from before roles has.
 /// A node from before roles refuses a file that has them, rather than read
 /// a role or a service as a person's name.
@@ -822,13 +1030,18 @@ fn parse(text: &str) -> io::Result<Parsed> {
             let bad = |why: &str| invalid(format!("peer {key}: {why}"));
             let (marked, rules): (Vec<&str>, Vec<&str>) =
                 words.partition(|word| word.starts_with(PERSON_MARK));
-            let (mut person, mut role, mut service) = (None, None, None);
+            let (mut person, mut role, mut service, mut origin) = (None, None, None, None);
             for word in marked {
                 let word = &word[PERSON_MARK.len_utf8()..];
                 if let Some(name) = word.strip_prefix(ROLE_WORD) {
                     let r = Role::from_str(name).map_err(|e| bad(&e.to_string()))?;
                     if role.replace(r).is_some() {
                         return Err(bad("more than one role"));
+                    }
+                } else if let Some(text) = word.strip_prefix(ORIGIN_WORD) {
+                    let o = WebOrigin::new(text).map_err(|e| bad(&e.to_string()))?;
+                    if origin.replace(o).is_some() {
+                        return Err(bad("more than one origin"));
                     }
                 } else if let Some(name) = word.strip_prefix(SERVICE_WORD) {
                     let n = Person::new(name)
@@ -843,16 +1056,20 @@ fn parse(text: &str) -> io::Result<Parsed> {
                     }
                 }
             }
-            let paired = match (service, person, role) {
-                (Some(name), None, None) => PairedAs::Service(name),
-                (Some(_), _, _) => {
-                    return Err(bad("a service has no person and no role of a device's"));
+            let paired = match (service, person, role, origin) {
+                (Some(name), None, None, None) => PairedAs::Service(name),
+                (Some(_), _, _, _) => {
+                    return Err(bad(
+                        "a service has no person, and no role or origin of a device's",
+                    ));
                 }
-                (None, person, role) => PairedAs::Device {
+                (None, person, role, origin) => PairedAs::Device {
                     role: role.unwrap_or(Role::Preview),
                     person,
+                    origin,
                 },
             };
+            paired.check().map_err(|e| bad(&e.to_string()))?;
             let scope = if rules.is_empty() {
                 Scope::all()
             } else {
@@ -1168,10 +1385,7 @@ mod tests {
         set.insert_as(
             phone,
             Scope::all(),
-            PairedAs::Device {
-                role: Role::App,
-                person: Some(ana.clone()),
-            },
+            PairedAs::device(Role::App, Some(ana.clone())),
         )
         .unwrap();
         set.insert_as(
@@ -1212,21 +1426,11 @@ mod tests {
             .insert_as(
                 phone,
                 Scope::all(),
-                PairedAs::Device {
-                    role: Role::App,
-                    person: Some(Person::new("bo").unwrap()),
-                },
+                PairedAs::device(Role::App, Some(Person::new("bo").unwrap())),
             )
             .unwrap();
         people
-            .insert_as(
-                anyone,
-                Scope::all(),
-                PairedAs::Device {
-                    role: Role::Preview,
-                    person: None,
-                },
-            )
+            .insert_as(anyone, Scope::all(), PairedAs::device(Role::Preview, None))
             .unwrap();
         people
             .insert_as(
@@ -1296,10 +1500,7 @@ mod tests {
         // Nor is a device paired for anyone while held: setup may have
         // removed them while the gateway was down.
         let new = NodeKey::generate().public();
-        let ana_app = PairedAs::Device {
-            role: Role::App,
-            person: Some(Person::new("ana").unwrap()),
-        };
+        let ana_app = PairedAs::device(Role::App, Some(Person::new("ana").unwrap()));
         let e = set
             .insert_as(new, Scope::all(), ana_app.clone())
             .unwrap_err();
@@ -1330,9 +1531,8 @@ mod tests {
     fn what_a_key_is_paired_as_never_changes() {
         let set = PeerSet::new();
         let (phone, setup) = (NodeKey::generate().public(), NodeKey::generate().public());
-        let device = |role, person: Option<&str>| PairedAs::Device {
-            role,
-            person: person.map(|p| Person::new(p).unwrap()),
+        let device = |role, person: Option<&str>| {
+            PairedAs::device(role, person.map(|p| Person::new(p).unwrap()))
         };
         let service = |name: &str| PairedAs::Service(Person::new(name).unwrap());
         set.insert_as(phone, Scope::all(), device(Role::Page, Some("ana")))
@@ -1389,10 +1589,7 @@ mod tests {
             set.insert_as(
                 a,
                 Scope::only(["pub"]).unwrap(),
-                PairedAs::Device {
-                    role: Role::Setup,
-                    person: Some(Person::new("ana").unwrap()),
-                },
+                PairedAs::device(Role::Setup, Some(Person::new("ana").unwrap())),
             )
             .unwrap();
             set.insert_as(
@@ -1413,10 +1610,10 @@ mod tests {
         let set = PeerSet::open(&path).unwrap();
         assert_eq!(
             set.paired_as(&a),
-            Some(PairedAs::Device {
-                role: Role::Setup,
-                person: Some(Person::new("ana").unwrap())
-            })
+            Some(PairedAs::device(
+                Role::Setup,
+                Some(Person::new("ana").unwrap())
+            ))
         );
         assert_eq!(
             set.paired_as(&b),
@@ -1424,10 +1621,10 @@ mod tests {
         );
         assert_eq!(
             set.paired_as(&c),
-            Some(PairedAs::Device {
-                role: Role::Preview,
-                person: Some(Person::new("bo").unwrap())
-            })
+            Some(PairedAs::device(
+                Role::Preview,
+                Some(Person::new("bo").unwrap())
+            ))
         );
         for bad in [
             format!("{c} @role:app @role:page"),
@@ -1437,6 +1634,147 @@ mod tests {
             format!("{c} @service:setup @role:app"),
             format!("{c} @service:setup @service:dot"),
             format!("{c} @service:Setup"),
+        ] {
+            std::fs::write(&path, format!("{bad}\n")).unwrap();
+            let e = PeerSet::open(&path).unwrap_err();
+            assert_eq!(e.kind(), io::ErrorKind::InvalidData, "{bad}");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn web_origins_read_as_a_browser_says_them() {
+        for (text, read) in [
+            ("https://setup.example", "https://setup.example"),
+            ("HTTPS://Setup.Example:443/", "https://setup.example"),
+            ("http://home.lan:80", "http://home.lan"),
+            ("http://home.lan:8080", "http://home.lan:8080"),
+            ("https://192.168.1.2:8443", "https://192.168.1.2:8443"),
+            ("http://[::1]:3000", "http://[::1]:3000"),
+            ("https://[2001:db8::1]", "https://[2001:db8::1]"),
+        ] {
+            assert_eq!(WebOrigin::new(text).unwrap().as_str(), read, "{text}");
+        }
+        for bad in [
+            "",
+            "null",
+            "setup.example",
+            "ftp://setup.example",
+            "https://",
+            "https://setup.example/page",
+            "https://setup.example?x",
+            "https://user@setup.example",
+            "https://setup.example:",
+            "https://setup.example:0",
+            "https://setup.example:65536",
+            "https://setup.example:+1",
+            "https://set up.example",
+            "https://[::1",
+            "https://[nope]",
+            "https://[::1]x",
+        ] {
+            assert!(WebOrigin::new(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn a_device_bound_to_an_origin_is_carried_only_from_it() {
+        let origin = |s: &str| Some(WebOrigin::new(s).unwrap());
+        let bound = |role| PairedAs::Device {
+            role,
+            person: None,
+            origin: origin("https://setup.example"),
+        };
+        let at = Some("https://setup.example");
+        let elsewhere = Some("https://evil.example");
+        let sandboxed = Some("null");
+        // Bound: from that origin alone, however the browser spells it.
+        for role in [Role::Setup, Role::Page, Role::Preview] {
+            assert!(bound(role).reached_from(at));
+            assert!(bound(role).reached_from(Some("HTTPS://SETUP.EXAMPLE:443")));
+            assert!(!bound(role).reached_from(elsewhere));
+            assert!(!bound(role).reached_from(sandboxed));
+            assert!(!bound(role).reached_from(None), "nor from a native client");
+        }
+        // Unbound: an app, setup or service only natively; a page anywhere.
+        for paired in [
+            PairedAs::device(Role::App, None),
+            PairedAs::device(Role::Setup, None),
+            PairedAs::Service(Person::new("setup").unwrap()),
+        ] {
+            assert!(paired.reached_from(None), "{paired:?}");
+            assert!(!paired.reached_from(at), "{paired:?}");
+            assert!(!paired.reached_from(sandboxed), "{paired:?}");
+        }
+        for role in [Role::Page, Role::Preview] {
+            let paired = PairedAs::device(role, None);
+            assert!(paired.reached_from(None) && paired.reached_from(elsewhere));
+            assert!(paired.reached_from(sandboxed));
+        }
+        // An app is never bound to an origin.
+        assert!(bound(Role::App).check().is_err());
+
+        let set = PeerSet::new();
+        let (setup, app, gone) = (
+            NodeKey::generate().public(),
+            NodeKey::generate().public(),
+            NodeKey::generate().public(),
+        );
+        set.insert_as(setup, Scope::all(), bound(Role::Setup))
+            .unwrap();
+        set.insert_as(app, Scope::all(), PairedAs::device(Role::App, None))
+            .unwrap();
+        assert!(set.relays(&setup, at) && !set.relays(&setup, None));
+        assert!(set.relays(&app, None) && !set.relays(&app, at));
+        assert!(!set.relays(&gone, None), "not paired, not carried");
+        let e = set
+            .insert_as(gone, Scope::all(), bound(Role::App))
+            .unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::InvalidInput);
+        assert!(!set.contains(&gone));
+        // Its origin never changes, as its role never does.
+        let moved = PairedAs::Device {
+            role: Role::Setup,
+            person: None,
+            origin: origin("https://evil.example"),
+        };
+        let e = set.insert_as(setup, Scope::all(), moved).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::InvalidInput);
+        assert!(set.relays(&setup, at));
+        // Paired again without a role named, it keeps its origin.
+        set.insert_for(setup, Scope::all(), Some(Person::new("ana").unwrap()))
+            .unwrap();
+        assert!(set.relays(&setup, at) && !set.relays(&setup, None));
+    }
+
+    #[test]
+    fn a_peers_file_keeps_a_devices_origin() {
+        let dir = std::env::temp_dir().join(format!("kuri-link-origin-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("peers");
+        let a = NodeKey::generate().public();
+        let setup = PairedAs::Device {
+            role: Role::Setup,
+            person: Some(Person::new("ana").unwrap()),
+            origin: Some(WebOrigin::new("https://setup.example").unwrap()),
+        };
+        PeerSet::open(&path)
+            .unwrap()
+            .insert_as(a, Scope::all(), setup.clone())
+            .unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            text.contains(&format!(
+                "{a} @ana @role:setup @origin:https://setup.example\n"
+            )),
+            "{text}"
+        );
+        assert_eq!(PeerSet::open(&path).unwrap().paired_as(&a), Some(setup));
+        for bad in [
+            format!("{a} @role:setup @origin:setup.example"),
+            format!("{a} @role:setup @origin:https://a.example @origin:https://b.example"),
+            format!("{a} @role:app @origin:https://setup.example"),
+            format!("{a} @service:setup @origin:https://setup.example"),
         ] {
             std::fs::write(&path, format!("{bad}\n")).unwrap();
             let e = PeerSet::open(&path).unwrap_err();
