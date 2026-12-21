@@ -601,6 +601,12 @@ async fn roles_and_services_reach_the_back_end() {
         Err(CallError::Fault(f)) => assert_eq!(f.code, FaultCode::Denied),
         other => panic!("a narrowed device used what it no longer may: {other:?}"),
     }
+    assert_eq!(
+        command(&dir.0, &["scope", &id, "--all-apps"]).unwrap(),
+        format!("the phone {id} may use all apps\n")
+    );
+    let what: What = echo.call_typed("what", &()).await.unwrap();
+    assert_eq!(what, (some("ana"), some("setup"), None));
     command(&dir.0, &["scope", &id, "--app", "echo"]).unwrap();
     let what: What = echo.call_typed("what", &()).await.unwrap();
     assert_eq!(what, (some("ana"), some("setup"), None));
@@ -1185,7 +1191,7 @@ async fn the_gateways_own_relay_carries_each_key_from_where_it_lives() {
         .to_string();
     let url: RelayUrl = format!("http://{at}").parse().unwrap();
     let relay_arg = url.to_string();
-    let (_gateway, _) = start_with(&dir.0, &["--serve-relay", &at, "--relay", &relay_arg]);
+    let (gateway, _) = start_with(&dir.0, &["--serve-relay", &at, "--relay", &relay_arg]);
     let through_relay = |mut ticket: Ticket| {
         ticket.addr = PeerAddr::new(ticket.addr.id).with_relay(url.clone());
         ticket
@@ -1232,6 +1238,12 @@ async fn the_gateways_own_relay_carries_each_key_from_where_it_lives() {
 
     page.shutdown().await;
     native.shutdown().await;
+    // Stopped, it stops its relay as well, and in time.
+    gateway.stop();
+    assert!(
+        std::net::TcpListener::bind(&at).is_ok(),
+        "the relay's address is free"
+    );
 }
 
 /// Setup keeps a ticket's name, asks the gateway whom it paired, and

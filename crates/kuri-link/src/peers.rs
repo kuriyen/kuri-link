@@ -1869,6 +1869,38 @@ mod tests {
     }
 
     #[test]
+    fn a_rescope_is_kept_and_refused_for_whom_the_household_refuses() {
+        use crate::household::{Given, Household};
+        let dir = std::env::temp_dir().join(format!("kuri-link-rescope-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("peers");
+        let (ana, bo) = (NodeKey::generate().public(), NodeKey::generate().public());
+        let household = Household::new();
+        let set = PeerSet::open(&path)
+            .unwrap()
+            .with_household(household.clone());
+        let device = |name: &str| PairedAs::device(Role::App, Some(Person::new(name).unwrap()));
+        let narrow = Scope::only(["pub/get"]).unwrap();
+        set.insert_as(ana, narrow.clone(), device("ana")).unwrap();
+        set.insert_as(bo, narrow.clone(), device("bo")).unwrap();
+        set.rescope(ana, Scope::all()).unwrap();
+        assert_eq!(
+            PeerSet::open(&path).unwrap().scope(&ana),
+            Some(Scope::all())
+        );
+
+        household
+            .set(Given::from_words(1, ["ana=adult", "bo=removed"]).unwrap())
+            .unwrap();
+        let e = set.rescope(bo, Scope::all()).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(set.scope(&bo), Some(narrow.clone()));
+        set.rescope(ana, narrow.clone()).unwrap();
+        assert_eq!(PeerSet::open(&path).unwrap().scope(&ana), Some(narrow));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn a_peers_file_keeps_a_devices_origin() {
         let dir = std::env::temp_dir().join(format!("kuri-link-origin-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();

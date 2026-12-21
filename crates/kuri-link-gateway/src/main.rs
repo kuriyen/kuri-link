@@ -439,7 +439,9 @@ async fn run() -> Result<(), String> {
                         .into(),
                 );
             }
-            Scope::only(scope.iter().cloned()).map_err(|e| format!("--app: {e}"))?;
+            if !scope.is_empty() {
+                Scope::only(scope.iter().cloned()).map_err(|e| format!("--app: {e}"))?;
+            }
             let mut line = format!("scope {key}");
             for rule in &scope {
                 line.push_str(" --app ");
@@ -966,11 +968,26 @@ impl Home {
 /// What a `scope` line gives a phone already paired: `--app` words or
 /// `--all-apps`, as a `pair` line names them, and nothing else.
 fn scope_of(words: &[&str]) -> Result<Scope, String> {
-    let (scope, paired, member) = grant_of(words, None)?;
-    if paired != PairedAs::preview() || member.is_some() {
-        return Err("scope takes --app or --all-apps, and nothing else".into());
+    let mut rules = Vec::new();
+    let mut all_apps = false;
+    let mut words = words.iter();
+    while let Some(word) = words.next() {
+        match (*word, all_apps) {
+            ("--all-apps", false) => all_apps = true,
+            ("--app", _) => rules.push(
+                *words
+                    .next()
+                    .ok_or("--app names an app, or an app's method")?,
+            ),
+            _ => return Err("scope takes --app or --all-apps, and nothing else".into()),
+        }
     }
-    Ok(scope)
+    match (all_apps, rules.is_empty()) {
+        (true, true) => Ok(Scope::all()),
+        (false, false) => Scope::only(rules).map_err(|e| e.to_string()),
+        (true, false) => Err("--all-apps is every app: give it or --app, not both".into()),
+        (false, true) => Err("name what the phone may use: --app, or --all-apps".into()),
+    }
 }
 
 /// What a `pair` line gives the device: its scope, named by `--app` words
@@ -1208,8 +1225,31 @@ fn qr(text: &str) -> String {
 
 #[cfg(test)]
 mod grant_tests {
-    use super::grant_of;
+    use super::{grant_of, scope_of};
     use kuri_link::{PairedAs, Person, Role, WebOrigin};
+
+    #[test]
+    fn a_scope_line_names_what_the_phone_may_use_and_nothing_else() {
+        assert_eq!(scope_of(&["--all-apps"]).unwrap().to_string(), "all apps");
+        assert_eq!(
+            scope_of(&["--app", "pub/get", "--app", "dot"])
+                .unwrap()
+                .to_string(),
+            "only dot pub/get"
+        );
+        for words in [
+            &[][..],
+            &["--app"][..],
+            &["--all-apps", "--all-apps"][..],
+            &["--app", "pub", "--all-apps"][..],
+            &["--app", "pub", "--role", "preview"][..],
+            &["--app", "pub", "--person", "ana"][..],
+            &["--app", "pub", "--owner"][..],
+            &["--app", "pub", "--origin", "https://a.example"][..],
+        ] {
+            assert!(scope_of(words).is_err(), "{words:?}");
+        }
+    }
 
     #[test]
     fn a_pair_line_grants_only_what_it_names() {
@@ -1292,9 +1332,15 @@ mod relay_tests {
     use kuri_link::{NodeKey, PairedAs, Pairing, PeerId, PeerSet, Role, Scope, WebOrigin};
 
     fn carries(carried: &Carried, key: &PeerId, origins: &[&str]) -> bool {
+        let origins: Vec<&[u8]> = origins.iter().map(|o| o.as_bytes()).collect();
+        carries_bytes(carried, key, &origins)
+    }
+
+    fn carries_bytes(carried: &Carried, key: &PeerId, origins: &[&[u8]]) -> bool {
         let mut request = hyper::Request::builder().uri("/relay");
         for origin in origins {
-            request = request.header(hyper::header::ORIGIN, *origin);
+            let value = hyper::header::HeaderValue::from_bytes(origin).unwrap();
+            request = request.header(hyper::header::ORIGIN, value);
         }
         let (parts, ()) = request.body(()).unwrap().into_parts();
         let id = iroh_base::EndpointId::from_bytes(key.as_bytes()).unwrap();
@@ -1351,6 +1397,12 @@ mod relay_tests {
             "two origins are one too many"
         );
         assert!(carries(&carried, &page, elsewhere) && carries(&carried, &page, native));
+        // An origin that is not text is a browser's all the same.
+        let not_text: &[&[u8]] = &[b"https://setup.example\xff"];
+        for key in [gateway, back_end, app, setup] {
+            assert!(!carries_bytes(&carried, &key, not_text));
+        }
+        assert!(carries_bytes(&carried, &page, not_text));
         assert!(!carries(&carried, &stranger, native));
         assert!(!carries(&carried, &stranger, at_setup));
     }
