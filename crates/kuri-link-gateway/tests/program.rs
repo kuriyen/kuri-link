@@ -1290,7 +1290,43 @@ async fn setup_asks_after_a_ticket_by_its_name_and_withdraws_it() {
         command(&dir.0, &["ticket", &back_end.id()]).unwrap(),
         "gone\n"
     );
-    assert_eq!(command(&dir.0, &["ticket", "nothing"]).unwrap(), "gone\n");
+    let unknown = "0".repeat(32);
+    assert_eq!(command(&dir.0, &["ticket", &unknown]).unwrap(), "gone\n");
+    for name in ["", "a b", "a\nb"] {
+        assert!(command(&dir.0, &["ticket", name]).is_err(), "{name:?}");
+        assert!(command(&dir.0, &["withdraw", name]).is_err(), "{name:?}");
+    }
+
+    // A back end's ticket names the back end it paired.
+    let back_end_ticket = ticket(&dir.0, "back-end");
+    let server = Node::builder()
+        .relays(Relays::None)
+        .serve("echo", Methods::new())
+        .behind_gateway(back_end_ticket.addr.clone())
+        .bind()
+        .await
+        .unwrap();
+    server.pair_gateway(&back_end_ticket).await.expect("pairs");
+    assert_eq!(
+        command(&dir.0, &["ticket", &back_end_ticket.id()]).unwrap(),
+        format!("redeemed {}\n", server.id())
+    );
+    server.shutdown().await;
+
+    // And `pair` gives the name beside the ticket.
+    let out = Command::new(PROGRAM)
+        .arg("--dir")
+        .arg(&dir.0)
+        .args(["pair", "phone", "--app", "echo"])
+        .output()
+        .unwrap();
+    let printed: Ticket = String::from_utf8(out.stdout)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    let said = String::from_utf8(out.stderr).unwrap();
+    assert!(said.contains(&format!("named {},", printed.id())), "{said}");
 
     phone.shutdown().await;
     late.shutdown().await;

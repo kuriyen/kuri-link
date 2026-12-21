@@ -167,7 +167,8 @@
 //! person's devices without their pairing again. A key not paired is
 //! refused, never paired by it. `ticket NAME` says where the ticket of that
 //! name stands, the name `pair` gives beside it and `Ticket::id` says:
-//! `live`, `redeemed KEY` with the key it paired, or `gone` (expired,
+//! `live`; `redeeming`, while a device that presented it is being paired;
+//! `redeemed KEY` with the key it paired; or `gone` (expired,
 //! withdrawn, unknown, or redeemed more than a day ago or before the gateway
 //! last started). `withdraw NAME` withdraws a ticket not yet redeemed. So a
 //! home's setup keeps a ticket's name, never the ticket, and learns which
@@ -352,6 +353,11 @@ async fn run() -> Result<(), String> {
         return Err(
             "--role goes with pair phone or pair browser; a service's role is its own".into(),
         );
+    }
+    if let ["ticket" | "withdraw", name] = words.as_slice() {
+        if name.is_empty() || name.contains(char::is_whitespace) {
+            return Err(format!("{name:?} is not a ticket's name"));
+        }
     }
     if origin.is_some() && words.as_slice() != ["pair", "browser"] {
         return Err("--origin goes with pair browser: a phone's app is never a web page".into());
@@ -816,6 +822,7 @@ impl Home {
                     .unwrap_or(TicketState::Gone);
                 Ok(match state {
                     TicketState::Live => "live\n".into(),
+                    TicketState::Redeeming => "redeeming\n".into(),
                     TicketState::Redeemed(key) => format!("redeemed {key}\n"),
                     TicketState::Gone => "gone\n".into(),
                 })

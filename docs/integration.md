@@ -572,8 +572,10 @@ issued before the removal.
 
 **A ticket has a name.** `Ticket::id` is 32 hex digits hashed from the
 token, so it pairs nothing; a home's setup keeps it in place of the ticket.
-`Pairing::ticket(name)` says whether the ticket is still live, which key
-redeemed it (remembered for a day, in memory), or that it is gone, and
+`Pairing::ticket(name)` says whether the ticket is still live, being
+redeemed by a device that presented it, which key redeemed it (remembered
+for a day, in memory), or that it is gone; a ticket being redeemed is never
+gone before its pairing ends. And
 `Pairing::withdraw(name)` withdraws one not yet redeemed. On the gateway,
 `ticket NAME` and `withdraw NAME`.
 

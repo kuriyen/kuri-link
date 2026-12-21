@@ -64,8 +64,8 @@ published, so an app with a Flutter front end depends on a tag.
   never carries a bound device.
 - **A ticket has a name.** `Ticket::id` hashes the token into 32 hex
   digits that pair nothing. `Pairing::ticket` says by that name whether a
-  ticket is live, which key redeemed it (remembered for a day, in memory),
-  or that it is gone, and `Pairing::withdraw` withdraws it. On the gateway,
+  ticket is live, being redeemed, which key redeemed it (remembered for a
+  day, in memory), or that it is gone, and `Pairing::withdraw` withdraws it. On the gateway,
   `ticket NAME` and `withdraw NAME`, and `pair` prints the name beside the
   ticket.
 - **A paired device's scope can change in place.** `PeerSet::rescope`

@@ -161,6 +161,9 @@ fn ticket_id(token: &PairToken) -> String {
 pub enum TicketState {
     /// Not yet redeemed, and not expired.
     Live,
+    /// Presented by a device, which is being paired now: soon `Redeemed`,
+    /// or `Gone` if the pairing fails.
+    Redeeming,
     /// Redeemed: the key it paired.
     Redeemed(PeerId),
     /// Expired, withdrawn, or never issued here; or redeemed more than a day
@@ -170,6 +173,9 @@ pub enum TicketState {
 
 /// How long [`Pairing::ticket`] remembers whom a ticket paired.
 const REDEEMED_KEPT: Duration = Duration::from_secs(24 * 60 * 60);
+/// How long a ticket presented at the door is `Redeeming` at most: a device
+/// that presented it and never called the method has given up by then.
+const REDEEMING_AT_MOST: Duration = Duration::from_secs(2 * 60);
 
 impl fmt::Display for Ticket {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -253,7 +259,8 @@ impl FromStr for Ticket {
 pub struct Pairing {
     peers: PeerSet,
     tokens: Arc<Mutex<HashMap<PairToken, Outstanding>>>,
-    /// The tickets redeemed lately, by name: the key each paired, and when.
+    /// The tickets redeemed lately, by name: the key each paired, and when;
+    /// and those presented at the door whose pairing is under way.
     redeemed: Redeemed,
     /// The application whose method `pair` redeems a ticket: [`PAIR_APP`],
     /// or a gateway's own door for back ends.
@@ -479,10 +486,13 @@ impl Pairing {
             return TicketState::Live;
         }
         let mut redeemed = lock(&self.redeemed);
-        redeemed.retain(|_, (_, at)| at.elapsed() < REDEEMED_KEPT);
-        match redeemed.get(id) {
-            Some((key, _)) => TicketState::Redeemed(*key),
-            None => TicketState::Gone,
+        redeemed.prune();
+        if let Some((key, _)) = redeemed.paired.get(id) {
+            TicketState::Redeemed(*key)
+        } else if redeemed.pairing.contains_key(id) {
+            TicketState::Redeeming
+        } else {
+            TicketState::Gone
         }
     }
 
@@ -579,6 +589,11 @@ impl Authorizer for Pairing {
                 None => Err(not_paired(&req.peer)),
             }
         };
+        if let Some(id) = claims.as_ref().ok().and_then(claimed_ticket) {
+            let mut redeemed = lock(&self.redeemed);
+            redeemed.prune();
+            redeemed.pairing.insert(id, Instant::now());
+        }
         Box::pin(async move {
             claims.map(|claims| Caller {
                 origin: Origin::Peer(req.peer),
@@ -759,8 +774,46 @@ pub(crate) struct PairService {
     redeemed: Redeemed,
 }
 
-/// Tickets redeemed lately, by name: the key each paired, and when.
-type Redeemed = Arc<Mutex<HashMap<String, (PeerId, Instant)>>>;
+/// Tickets redeemed lately, by name: the key each paired, and when; and
+/// those presented at the door whose pairing is under way, since when.
+type Redeemed = Arc<Mutex<Redemptions>>;
+
+#[derive(Default)]
+struct Redemptions {
+    paired: HashMap<String, (PeerId, Instant)>,
+    pairing: HashMap<String, Instant>,
+}
+
+impl Redemptions {
+    fn prune(&mut self) {
+        self.paired
+            .retain(|_, (_, at)| at.elapsed() < REDEEMED_KEPT);
+        self.pairing
+            .retain(|_, at| at.elapsed() < REDEEMING_AT_MOST);
+    }
+}
+
+/// Ends a ticket's `Redeeming` however its pairing ends: as `Redeemed` if
+/// [`Pairing::finish`] said whom it paired, else as `Gone`.
+struct Finishing {
+    redeemed: Redeemed,
+    id: Option<String>,
+    paired: Option<PeerId>,
+}
+
+impl Drop for Finishing {
+    fn drop(&mut self) {
+        let Some(id) = self.id.take() else {
+            return;
+        };
+        let mut redeemed = lock(&self.redeemed);
+        redeemed.pairing.remove(&id);
+        if let Some(peer) = self.paired {
+            redeemed.prune();
+            redeemed.paired.insert(id, (peer, Instant::now()));
+        }
+    }
+}
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex
@@ -824,6 +877,11 @@ impl Service for PairService {
         args: Value,
     ) -> BoxFuture<'static, Result<Value, AppError>> {
         Box::pin(async move {
+            let mut finishing = Finishing {
+                redeemed: self.redeemed.clone(),
+                id: claimed_ticket(&caller.claims),
+                paired: None,
+            };
             let peer = match method.as_str() {
                 PAIR_METHOD => caller
                     .peer()
@@ -852,11 +910,7 @@ impl Service for PairService {
             .and_then(|inserted| inserted.map_err(|e| e.to_string()));
             match stored {
                 Ok(_) => {
-                    if let Some(id) = claimed_ticket(&caller.claims) {
-                        let mut redeemed = lock(&self.redeemed);
-                        redeemed.retain(|_, (_, at)| at.elapsed() < REDEEMED_KEPT);
-                        redeemed.insert(id, (peer, Instant::now()));
-                    }
+                    finishing.paired = Some(peer);
                     Ok(Value::Null)
                 }
                 Err(e) => Err(AppError::Failed(format!("storing the pairing: {e}"))),
@@ -1350,6 +1404,34 @@ mod tests {
             pairing.ticket(&ticket.id()),
             TicketState::Redeemed(long.public())
         );
+
+        // Expired, a ticket is gone and cannot be withdrawn.
+        let expired = pairing.issue(addr(), Duration::ZERO);
+        assert_eq!(pairing.ticket(&expired.id()), TicketState::Gone);
+        assert!(!pairing.withdraw(&expired.id()));
+
+        // Presented at the door, it is being redeemed until the pairing
+        // ends, never gone in between.
+        let ticket = pairing.issue(addr(), minute);
+        let phone = NodeKey::generate().public();
+        let caller = door(&pairing, phone, PAIR_METHOD, ticket.token.as_bytes()).unwrap();
+        assert_eq!(pairing.ticket(&ticket.id()), TicketState::Redeeming);
+        call(&pairing, caller, PAIR_METHOD, Value::Null).unwrap();
+        assert_eq!(pairing.ticket(&ticket.id()), TicketState::Redeemed(phone));
+
+        // A browser's ticket whose signature proves nothing pairs no one.
+        let (bad, ticket, temporary, long, _) = browser();
+        let caller = door(&bad, temporary, PAIR_KEY_METHOD, ticket.token.as_bytes()).unwrap();
+        assert_eq!(bad.ticket(&ticket.id()), TicketState::Redeeming);
+        let wrong = long.sign(b"not the message");
+        assert!(call(
+            &bad,
+            caller,
+            PAIR_KEY_METHOD,
+            pair_key_args(&long.public(), &wrong)
+        )
+        .is_err());
+        assert_eq!(bad.ticket(&ticket.id()), TicketState::Gone);
 
         // Withdrawn, a ticket pairs nothing.
         let ticket = pairing.issue(addr(), minute);
