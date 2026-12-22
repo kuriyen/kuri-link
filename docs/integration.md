@@ -295,8 +295,8 @@ Future<String> upper(LinkClient client, String text) async {
 `EchoPanel` in `examples/app/lib/main.dart` is a widget written this way: it
 gets a `LinkClient` and never learns where the back end runs.
 
-A request that fails throws `LinkError`. Its `fault` is set when the back end
-answered:
+A request that fails throws `LinkError`, and so does connecting. Its `fault` is
+set when the back end answered:
 
 | `fault` | Meaning |
 |---|---|
@@ -304,9 +304,20 @@ answered:
 | `methodNotFound` | The application serves no method by that name. |
 | `badRequest` | The arguments did not fit the method. |
 | `app` | The method ran and failed. |
+| `unavailable` | A gateway answered, and the back end that serves the application there is away: try again later. |
+| `notServed` | The peer answered, and has no such application: none by that name, or none this release can talk to. |
 | `unsupportedVersion` | The back end does not speak this wire version. |
 | `unknown` | A code from a newer back end. |
 | `null` | No answer came: a bad argument on this side, an unreachable back end, a broken stream. |
+
+`notServed` comes from connecting, or from the first request after a lost
+connection. Waiting does not mend it: someone adds the application to the
+home, or updates one of the two sides, for the refusal looks the same when the
+peer speaks another version of the wire format. The peer has not proven its
+key at that point, so show it to the person, and keep the pairing. In Rust it
+is `Error::Connect` with `failure: ConnectFailure::NotServed`, inside a
+`CallError::Connect` when a request had to connect again; `Unreached` is a
+peer that did not answer.
 
 Reading a stream throws one too when the back end broke off partway, so a
 `readToEnd` that returns has everything. Its `streamCode` is then the code the

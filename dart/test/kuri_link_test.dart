@@ -285,6 +285,28 @@ void main() {
     expect(again.id(), node.id());
   });
 
+  test('an app the back end does not serve is not a back end gone', () async {
+    await expectLater(
+      node.connect(peer: backEnd, app: 'another-app', credential: null),
+      faultOf(FaultCode.notServed),
+    );
+    // Something that never answers has this port.
+    final nobody = await RawDatagramSocket.bind(
+      InternetAddress.loopbackIPv4,
+      0,
+    );
+    addTearDown(nobody.close);
+    final gone = PeerAddr(
+      id: node.id(),
+      addrs: ['127.0.0.1:${nobody.port}'],
+      relays: const [],
+    );
+    await expectLater(
+      node.connect(peer: gone, app: app, credential: null),
+      faultOf(null),
+    );
+  });
+
   test('errors that never reach a back end carry no fault', () async {
     await expectLater(
       node.openApp(

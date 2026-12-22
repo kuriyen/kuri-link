@@ -1,14 +1,14 @@
 //! The surface a Dart front end binds to, driven from Rust: pair with a back
 //! end by the text of its QR code, then call it.
 
-use std::net::{Ipv4Addr, SocketAddr};
+use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
 use std::str::FromStr;
 use std::time::Duration;
 
 use kuri_link::{
     Methods, Node, NodeKey, Pairing, PeerSet, RelayUrl, Relays, StreamError, STREAM_FAILED,
 };
-use kuri_link_ffi::{Backend, LinkNode};
+use kuri_link_ffi::{Backend, FaultCode, LinkNode};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::mpsc;
 
@@ -58,6 +58,74 @@ async fn a_front_end_pairs_by_ticket_text_then_calls() {
 
     let _ = std::fs::remove_file(&key);
     server.shutdown().await;
+}
+
+/// Both when the front end connects, and when a client whose connection was
+/// lost does so again for its next request.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_app_the_back_end_does_not_serve_is_not_a_back_end_gone() {
+    let pairing = Pairing::new(PeerSet::new());
+    let key = NodeKey::generate();
+    let serve = |socket: SocketAddr, app| {
+        let echo = Methods::new().unary("echo", |_caller, args| async move { Ok(args) });
+        Node::builder()
+            .secret_key(key.clone())
+            .relays(Relays::None)
+            .bind_addr(socket)
+            .pairing(pairing.clone())
+            .serve(app, echo)
+            .bind()
+    };
+    let server = serve((Ipv4Addr::LOCALHOST, 0).into(), "echo").await;
+    let server = server.unwrap();
+    let addr = server.bound_addr();
+    let socket = *addr.addrs.first().unwrap();
+    let ticket = pairing.issue(addr, Duration::from_secs(60));
+    let node = LinkNode::start_with_key(kuri_link_ffi::new_key(), Vec::new())
+        .await
+        .unwrap();
+    let peer = node.pair(ticket.to_string()).await.expect("pairs");
+    let connect = || node.connect(peer.clone(), "echo".into(), None);
+    let client = connect().await.unwrap();
+    let call = || client.call("echo".into(), Vec::new());
+    call().await.unwrap();
+
+    // The test keeps the port, which another node could get otherwise, and
+    // answers nothing on it.
+    server.shutdown().await;
+    let nobody = retaken(|| async { UdpSocket::bind(socket) }).await;
+    let e = connect().await.map(drop).unwrap_err();
+    assert_eq!(e.fault, None, "{e}");
+    let e = call().await.unwrap_err();
+    assert_eq!(e.fault, None, "{e}");
+
+    drop(nobody);
+    let server = retaken(|| serve(socket, "another-app")).await;
+    let e = connect().await.map(drop).unwrap_err();
+    assert_eq!(e.fault, Some(FaultCode::NotServed), "{e}");
+    let e = call().await.unwrap_err();
+    assert_eq!(e.fault, Some(FaultCode::NotServed), "{e}");
+
+    node.shutdown().await;
+    server.shutdown().await;
+}
+
+/// What `bind` binds to a port that was just let go. Another test, asking for
+/// any free port, may hold it meanwhile.
+async fn retaken<T, E, F>(bind: impl Fn() -> F) -> T
+where
+    F: std::future::Future<Output = Result<T, E>>,
+{
+    tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            match bind().await {
+                Ok(bound) => return bound,
+                Err(_) => tokio::time::sleep(Duration::from_millis(100)).await,
+            }
+        }
+    })
+    .await
+    .expect("the port is free again")
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -10,8 +10,8 @@ use std::str::FromStr;
 
 use flutter_rust_bridge::frb;
 use kuri_link::{
-    CallError, Node, NodeKey, PeerId, RecvHalf, RelayUrl, Relays, SendHalf, StreamError, Ticket,
-    Value,
+    CallError, ConnectFailure, Node, NodeKey, PeerId, RecvHalf, RelayUrl, Relays, SendHalf,
+    StreamError, Ticket, Value,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::{watch, Mutex};
@@ -70,9 +70,9 @@ pub enum Backend {
   String toString() => fault == null ? 'LinkError: $message' : 'LinkError(${fault!.name}): $message';
 ")]
 pub struct LinkError {
-    /// Set when the back end answered with a refusal or a failure. Absent when
-    /// the request never got an answer: a bad argument, an unreachable peer,
-    /// a broken stream.
+    /// Set when the back end answered with a refusal or a failure, or turned
+    /// the app down as one it does not serve. Absent when the request never got
+    /// an answer: a bad argument, an unreachable peer, a broken stream.
     pub fault: Option<FaultCode>,
     pub message: String,
     /// Set when the other end ended a stream with an error, so that what was
@@ -123,7 +123,24 @@ impl From<CallError> for LinkError {
                 fault: Some(fault.code.into()),
                 ..LinkError::new(fault.message)
             },
+            CallError::Connect(e) => e.into(),
             other => LinkError::other(other),
+        }
+    }
+}
+
+impl From<kuri_link::Error> for LinkError {
+    fn from(e: kuri_link::Error) -> LinkError {
+        let not_served = matches!(
+            e,
+            kuri_link::Error::Connect {
+                failure: ConnectFailure::NotServed,
+                ..
+            }
+        );
+        LinkError {
+            fault: not_served.then_some(FaultCode::NotServed),
+            ..LinkError::other(e)
         }
     }
 }
@@ -142,8 +159,14 @@ pub enum FaultCode {
     MethodNotFound,
     /// The method ran and failed.
     App,
-    /// A gateway answered, and no back end serves the app there now.
+    /// A gateway answered, and no back end serves the app there now. One did
+    /// before, so asking again later may help.
     Unavailable,
+    /// The peer answered, and serves no app by that name, or none that speaks
+    /// this wire version: it does not say which. Never on the wire: this is how
+    /// a connection that was turned down reads. It comes before the peer has
+    /// proven its key, so tell the person, and do not forget the peer for it.
+    NotServed,
     /// A code from a newer back end.
     Unknown,
 }
@@ -257,6 +280,7 @@ impl LinkNode {
     pub async fn pair(&self, ticket: String) -> Result<PeerAddr, LinkError> {
         let ticket = Ticket::from_str(&ticket).map_err(LinkError::other)?;
         let addr = self.inner.pair(&ticket).await.map_err(|e| match e {
+            kuri_link::PairError::Connect(e) => LinkError::from(e),
             kuri_link::PairError::Call(e) => LinkError::from(e),
             other => LinkError::other(other),
         })?;
@@ -283,11 +307,7 @@ impl LinkNode {
         credential: Option<Vec<u8>>,
     ) -> Result<LinkClient, LinkError> {
         let addr = peer.parse()?;
-        let mut client = self
-            .inner
-            .connect(addr, &app)
-            .await
-            .map_err(LinkError::other)?;
+        let mut client = self.inner.connect(addr, &app).await?;
         if let Some(credential) = credential {
             client = client.with_credential(credential);
         }

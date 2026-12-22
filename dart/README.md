@@ -66,10 +66,11 @@ final sum = cbor.decode(await client.call(
 
 Failures throw `LinkError`. Its `fault` says how the back end answered
 (`denied`: pair first; `methodNotFound`; `badRequest`; `app`: the method
-failed), and is null when no answer came: a bad argument, an unreachable peer,
-a broken stream. Its `streamCode` is set when the back end ended a stream with
-an error, so that what was read is not the whole. On the wire `methodNotFound` is `no_such_method`; Dart
-reserves that name.
+failed; `unavailable`: the app's back end is away; `notServed`: the peer has no
+such app), and is null when no answer came: a bad argument, an unreachable
+peer, a broken stream. Its `streamCode` is set when the back end ended a stream
+with an error, so that what was read is not the whole. On the wire
+`methodNotFound` is `no_such_method`; Dart reserves that name.
 
 ## One native library per app
 

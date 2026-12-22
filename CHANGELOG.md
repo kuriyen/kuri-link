@@ -67,6 +67,19 @@ published, so an app with a Flutter front end depends on a tag.
   device's connection, and 1000 on a back end's connection to its gateway, or
   as many as `NodeBuilder::max_streams` says; one more waits until another
   ends. Behind a gateway it takes only a new back end.
+- **An application a peer does not serve no longer looks like a peer that is
+  off.** Only the text of the error told the two apart. `Error::Connect` has
+  the difference as a value, `failure`: `NotServed` when the peer answered and
+  turned the application down, `Unreached` when it did not answer. In Dart,
+  `LinkError.fault` is the new `FaultCode.notServed` for the first, and null
+  for the second, as before. It means "none by that name, or none in this wire
+  format", for a refused handshake does not say which. Nothing new is sent, so
+  it takes only a new caller, and a peer of any release is read this way.
+- **Breaking:** `Error::Connect` has a new field, `failure`, and its fields are
+  now `non_exhaustive`, so a pattern for it ends in `..`. A request that had to
+  connect again, and could not, fails with the new `CallError::Connect`, which
+  holds that error; it was a `CallError::Wire`. In Dart, a `switch` on
+  `FaultCode` needs a case for `notServed` or a default.
 - **Breaking:** `Duplex`'s halves are `Box<dyn SendHalf>` and
   `Box<dyn RecvHalf>`, which read, write and pass for what they were. Code
   that makes a `Duplex` of a reader and a writer of its own type implements

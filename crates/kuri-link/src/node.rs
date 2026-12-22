@@ -134,12 +134,39 @@ pub enum Relays {
 pub enum Error {
     #[error("binding the endpoint: {0}")]
     Bind(String),
+    /// `peer` was not connected to for `app`. More may be said of it later, so
+    /// a pattern for it ends in `..`.
     #[error("connecting to {peer} for {app}: {reason}")]
+    #[non_exhaustive]
     Connect {
         peer: String,
         app: String,
+        /// What went wrong, for a program to go by.
+        failure: ConnectFailure,
+        /// The same, and more of it, for a person to read.
         reason: String,
     },
+}
+
+/// What went wrong when a peer was dialed. More cases may come, so a `match`
+/// on it needs a wildcard arm.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ConnectFailure {
+    /// The peer answered, and turned down the application: it serves none by
+    /// that name, or none in this library's wire format. The two look the
+    /// same, since both are part of the one name that is turned down. A
+    /// gateway answers so for an application that no back end has registered
+    /// with it, and [`FaultCode::Unavailable`](crate::FaultCode::Unavailable)
+    /// for one whose back end is away.
+    ///
+    /// The answer comes before the peer has proven its key, so it is something
+    /// to tell a person, and no reason to forget the peer: whatever has the
+    /// peer's old address by now can give it.
+    NotServed,
+    /// The peer did not answer, or no connection came of it for another
+    /// reason.
+    Unreached,
 }
 
 /// A request that did not produce a result. More cases may come, so a
@@ -153,6 +180,10 @@ pub enum CallError {
     /// The request never completed at the wire level.
     #[error(transparent)]
     Wire(#[from] WireError),
+    /// The connection had been lost, and dialing the peer again failed: the
+    /// request was not sent.
+    #[error(transparent)]
+    Connect(#[from] Error),
     /// The result did not decode into the requested type.
     #[error("decoding the result: {0}")]
     Decode(String),
@@ -915,12 +946,9 @@ fn only_local(addr: &PeerAddr) -> bool {
     addr.relays.is_empty() && !addr.addrs.iter().any(is_global)
 }
 
-/// Why dialing a peer failed.
+/// Why dialing a peer failed: a [`ConnectFailure`], and what is known of it.
 enum Failure {
-    /// The peer answered, but serves no application by the name asked for,
-    /// or none in this wire format: both are part of the ALPN.
     NotServed,
-    /// The peer could not be reached, or the handshake failed otherwise.
     Unreached(String),
 }
 
@@ -940,20 +968,26 @@ fn not_served(e: &ConnectError) -> bool {
 }
 
 fn connect_error(addr: &PeerAddr, app: &str, failure: Failure) -> Error {
-    let reason = match failure {
+    let (failure, reason) = match failure {
         // It answered, so where it can be reached from is beside the point.
-        Failure::NotServed => {
-            format!("it answered, but does not serve that app in wire format {WIRE_VERSION}")
-        }
-        Failure::Unreached(reason) if only_local(addr) => format!(
-            "{reason}; it has no address outside its own network and no relay, \
-             so only a device on that network can reach it"
+        Failure::NotServed => (
+            ConnectFailure::NotServed,
+            format!("it answered, but does not serve that app in wire format {WIRE_VERSION}"),
         ),
-        Failure::Unreached(reason) => reason,
+        Failure::Unreached(mut reason) => {
+            if only_local(addr) {
+                reason.push_str(
+                    "; it has no address outside its own network and no relay, \
+                     so only a device on that network can reach it",
+                );
+            }
+            (ConnectFailure::Unreached, reason)
+        }
     };
     Error::Connect {
         peer: addr.id.fmt_short(),
         app: app.to_owned(),
+        failure,
         reason,
     }
 }
@@ -1006,7 +1040,7 @@ impl Remote {
     /// was lost, or heard nothing from the peer for [`STALE`]. A request
     /// already under way when its connection is lost fails instead of being
     /// sent again, since it may have taken effect.
-    async fn connection(&self) -> Result<Connection, WireError> {
+    async fn connection(&self) -> Result<Connection, Error> {
         let (conn, fresh) = {
             let link = lock(&self.link);
             (link.conn.clone(), link.hearing.fresh(now()))
@@ -1037,8 +1071,7 @@ impl Remote {
             waker,
             ConnectOptions::new(),
         )
-        .await
-        .map_err(|e| WireError::Stream(e.to_string()))?;
+        .await?;
         *lock(&self.link) = Link::new(conn.clone());
         Ok(conn)
     }
@@ -1395,7 +1428,7 @@ impl Client {
 
     /// The connection for a request to a remote back end, which also starts
     /// reading the back end's address updates there.
-    async fn connection(&self, remote: &Arc<Remote>) -> Result<Connection, WireError> {
+    async fn connection(&self, remote: &Arc<Remote>) -> Result<Connection, Error> {
         let conn = remote.connection().await?;
         remote.follow(&conn, self.header(Op::Open, ADDR_METHOD, Value::Null));
         Ok(conn)

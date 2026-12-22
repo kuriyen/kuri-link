@@ -1,14 +1,14 @@
 //! End-to-end over real iroh endpoints on the loopback interface, with relays
 //! off — so these tests need no network and no third party.
 
-use std::net::{Ipv4Addr, SocketAddr};
+use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
 use kuri_link::{
-    Allowlist, BoxFuture, CallError, Client, FaultCode, Methods, Node, NodeKey, PeerAddr, Relays,
-    Route, Value, Waker,
+    Allowlist, BoxFuture, CallError, Client, ConnectFailure, Error, FaultCode, Methods, Node,
+    NodeKey, PeerAddr, Relays, Route, Value, Waker,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -225,6 +225,91 @@ async fn an_app_the_peer_does_not_serve_fails_at_the_handshake() {
     server.shutdown().await;
 }
 
+/// Why the peer was not connected to.
+fn failure(e: Error) -> ConnectFailure {
+    match e {
+        Error::Connect { failure, .. } => failure,
+        other => panic!("not about connecting: {other}"),
+    }
+}
+
+/// A person waits for a home that is off, and not for an app it does not
+/// have. Whoever connects can tell the two apart, and so can a client whose
+/// connection was lost meanwhile, which dials again for its next request.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_peer_without_the_app_is_not_a_peer_that_is_gone() {
+    let key = NodeKey::generate();
+    let paired = key.public();
+    let server_key = NodeKey::generate();
+    let serve = |socket, app| {
+        Node::builder()
+            .secret_key(server_key.clone())
+            .relays(Relays::None)
+            .bind_addr(socket)
+            .authorizer(Allowlist::new([paired]))
+            .serve(app, methods())
+            .bind()
+    };
+    let server = serve(loopback(), APP).await.unwrap();
+    let addr = server.bound_addr();
+    let socket = *addr.addrs.first().unwrap();
+    let client_node = client_with(key).await;
+    let client = client_node.connect(addr.clone(), APP).await.unwrap();
+    client.call("echo", Value::Null).await.unwrap();
+    let both = || async {
+        let (dialed, called) = tokio::join!(
+            client_node.connect(addr.clone(), APP),
+            client.call("echo", Value::Null)
+        );
+        let called = match called {
+            Err(CallError::Connect(e)) => failure(e),
+            other => panic!("not for want of a connection: {other:?}"),
+        };
+        (dialed.map(drop).map_err(failure), called)
+    };
+
+    // No node there, and nothing else that would answer: the test keeps the
+    // port to itself, or another node could get it.
+    server.shutdown().await;
+    let nobody = retaken(|| async { UdpSocket::bind(socket) }).await;
+    let unreached = ConnectFailure::Unreached;
+    assert_eq!(both().await, (Err(unreached), unreached));
+
+    drop(nobody);
+    let server = retaken(|| serve(socket, "another-app")).await;
+    let not_served = ConnectFailure::NotServed;
+    assert_eq!(both().await, (Err(not_served), not_served));
+
+    // The answer comes before the peer has proven its key, so whatever has
+    // the address by now can give it. To connect takes the key.
+    let elsewhere = PeerAddr::new(NodeKey::generate().public()).with_addr(socket);
+    for (app, expected) in [(APP, not_served), ("another-app", unreached)] {
+        let e = client_node.connect(elsewhere.clone(), app).await;
+        assert_eq!(e.map(drop).map_err(failure), Err(expected), "{app}");
+    }
+
+    client_node.shutdown().await;
+    server.shutdown().await;
+}
+
+/// What `bind` binds to a port that was just let go. Another test, asking for
+/// any free port, may hold it meanwhile.
+async fn retaken<T, E, F>(bind: impl Fn() -> F) -> T
+where
+    F: std::future::Future<Output = Result<T, E>>,
+{
+    tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            match bind().await {
+                Ok(bound) => return bound,
+                Err(_) => tokio::time::sleep(Duration::from_millis(100)).await,
+            }
+        }
+    })
+    .await
+    .expect("the port is free again")
+}
+
 /// The back end goes away and comes back on the same key and socket, as a
 /// home server does when it restarts. A phone out of signal for longer than
 /// QUIC's idle timeout loses its connection the same way.
@@ -259,19 +344,7 @@ async fn a_client_dials_again_once_its_connection_is_lost() {
     .await
     .expect("a lost connection has no path");
 
-    // Another test, asking for any free port, may hold this one meanwhile.
-    let server = tokio::time::timeout(Duration::from_secs(30), async {
-        loop {
-            match serve(socket).await {
-                Err(kuri_link::Error::Bind(_)) => {
-                    tokio::time::sleep(Duration::from_millis(100)).await
-                }
-                bound => return bound.unwrap(),
-            }
-        }
-    })
-    .await
-    .expect("the port is free again");
+    let server = retaken(|| serve(socket)).await;
     // Requests that find the connection lost together all get through.
     let calls = (0..8).map(|_| {
         let (client, hi) = (client.clone(), hi.clone());

@@ -31,7 +31,15 @@ process or sandbox boundary.
 ## Wire format (version 1)
 
 - **ALPN** `kuri-link/1/<app>` — one per application and wire version. A peer that
-  does not serve the app, or speaks another version, refuses at the handshake.
+  does not serve the app, or speaks another version, refuses at the handshake,
+  with TLS's own alert for it, `no_application_protocol`. The caller reads that
+  as *not served* (`ConnectFailure::NotServed`, in Dart the fault `notServed`),
+  which is not the silence of a peer that is off. The alert does not say which
+  of the two it was: the name is turned down whole. So *not served* has a code
+  of its own, on the caller's side only, and is neither `unavailable`, which
+  waiting may mend, nor `unsupported_version`. It is also sent before the peer
+  has proven its key, so it is a hint for a person, and no ground for a program
+  to forget the peer.
 - **One request per QUIC bidirectional stream.** No head-of-line blocking
   between requests; concurrency is QUIC's.
 - **Frame**: 4-byte big-endian length, then CBOR. Default limit 1 MiB per frame;

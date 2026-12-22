@@ -9,8 +9,9 @@ use std::time::Duration;
 
 use iroh_relay::server::{Access, AccessControl, ClientRequest};
 use kuri_link::{
-    CallError, FaultCode, Gateway, Methods, Node, NodeKey, Pairing, PeerAddr, PeerId, PeerSet,
-    Person, Registration, RelayUrl, Relays, Scope, Value, PAIR_APP, PAIR_KEY_METHOD,
+    CallError, ConnectFailure, Error, FaultCode, Gateway, Methods, Node, NodeKey, Pairing,
+    PeerAddr, PeerId, PeerSet, Person, Registration, RelayUrl, Relays, Scope, Value, PAIR_APP,
+    PAIR_KEY_METHOD,
 };
 
 const APP: &str = "echo";
@@ -197,6 +198,19 @@ async fn a_browser_pairs_through_the_relay_and_its_temporary_key_reaches_nothing
         Value::Array(vec!["camera".into(), "hi".into()]),
         "forwarded to the back end"
     );
+    // Through a relay too, an app the home does not have is not a home that
+    // is off.
+    let missing = browser.connect(home_addr.clone(), "not-registered").await;
+    assert!(
+        matches!(
+            missing.map(drop),
+            Err(Error::Connect {
+                failure: ConnectFailure::NotServed,
+                ..
+            })
+        ),
+        "the gateway answered"
+    );
 
     // The temporary key still holds its relay connection, as a relay asks
     // only on connect, and is refused everywhere, the pairing door included.
@@ -245,6 +259,41 @@ async fn a_browser_pairs_through_the_relay_and_its_temporary_key_reaches_nothing
     for node in [intruder, browser, narrow, elsewhere, camera, home] {
         node.shutdown().await;
     }
+    let _ = relay.shutdown().await;
+}
+
+/// A relay says nothing of a peer that is not there, so the device waits until
+/// it gives up. A home that is there says at once that it has no such app.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_home_that_is_off_is_not_one_without_the_app_through_the_relay_either() {
+    let mut config = iroh_relay::server::ServerConfig::default();
+    config.relay = Some(iroh_relay::server::RelayConfig::new(loopback()));
+    let relay = iroh_relay::server::Server::spawn(config).await.unwrap();
+    let url: RelayUrl = format!("http://{}", relay.http_addr().unwrap())
+        .parse()
+        .unwrap();
+    let home = Node::builder()
+        .relays(Relays::Custom(vec![url.clone()]))
+        .bind_addr(loopback())
+        .pairing(Pairing::new(PeerSet::new()))
+        .serve("another-app", echo("home"))
+        .bind()
+        .await
+        .unwrap();
+    let home_addr = PeerAddr::new(home.id()).with_relay(url.clone());
+    let browser = relayed(NodeKey::generate(), &url).await;
+    let dial = || async {
+        let dialed = tokio::time::timeout(PATIENCE, browser.connect(home_addr.clone(), APP));
+        match dialed.await.expect("an answer, or none for too long") {
+            Err(Error::Connect { failure, .. }) => failure,
+            other => panic!("not about connecting: {:?}", other.map(drop)),
+        }
+    };
+    assert_eq!(dial().await, ConnectFailure::NotServed);
+    home.shutdown().await;
+    assert_eq!(dial().await, ConnectFailure::Unreached);
+
+    browser.shutdown().await;
     let _ = relay.shutdown().await;
 }
 

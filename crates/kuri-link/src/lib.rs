@@ -79,8 +79,8 @@ pub use hooks::{
 pub use household::{Given, Household, HouseholdError, Member, Source};
 pub use local::register_local;
 pub use node::{
-    CallError, Client, Error, Node, NodeBuilder, PathInfo, Reach, Relays, Route, ADDR_METHOD,
-    RESERVED_PREFIX,
+    CallError, Client, ConnectFailure, Error, Node, NodeBuilder, PathInfo, Reach, Relays, Route,
+    ADDR_METHOD, RESERVED_PREFIX,
 };
 pub use pairing::{
     PairError, PairToken, Pairing, Ticket, TicketError, TicketState, PAIR_APP, PAIR_KEY_METHOD,

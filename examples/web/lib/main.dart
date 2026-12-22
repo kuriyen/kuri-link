@@ -83,6 +83,8 @@ Future<Map<String, Object?>> run(
 
     out['failed_stream_code'] = await failedStream(client);
 
+    out['missing_app_fault'] = await missingApp(node, backEnd);
+
     if (idle > Duration.zero) {
       await Future<void>.delayed(idle);
       w = Stopwatch()..start();
@@ -158,6 +160,18 @@ Future<int?> failedStream(LinkClient client) async {
   await givenUp.reset(code: 17);
   await waiting;
   return code;
+}
+
+/// How the back end answers for an app it does not serve. No answer would be a
+/// back end that is off.
+Future<String> missingApp(LinkNode node, PeerAddr backEnd) async {
+  try {
+    await node.connect(peer: backEnd, app: 'no-such-app');
+  } on LinkError catch (e) {
+    if (e.fault == FaultCode.notServed) return e.fault!.name;
+    rethrow;
+  }
+  throw StateError('the back end serves an app nobody gave it');
 }
 
 /// For the harness: `window.kuriLink.run({upper, idleMs})` resolves to the

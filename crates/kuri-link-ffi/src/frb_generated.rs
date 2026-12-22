@@ -1384,7 +1384,8 @@ impl SseDecode for crate::api::FaultCode {
             3 => crate::api::FaultCode::MethodNotFound,
             4 => crate::api::FaultCode::App,
             5 => crate::api::FaultCode::Unavailable,
-            6 => crate::api::FaultCode::Unknown,
+            6 => crate::api::FaultCode::NotServed,
+            7 => crate::api::FaultCode::Unknown,
             _ => unreachable!("Invalid variant for FaultCode: {}", inner),
         };
     }
@@ -1725,7 +1726,8 @@ impl flutter_rust_bridge::IntoDart for crate::api::FaultCode {
             Self::MethodNotFound => 3.into_dart(),
             Self::App => 4.into_dart(),
             Self::Unavailable => 5.into_dart(),
-            Self::Unknown => 6.into_dart(),
+            Self::NotServed => 6.into_dart(),
+            Self::Unknown => 7.into_dart(),
             _ => unreachable!(),
         }
     }
@@ -1924,7 +1926,8 @@ impl SseEncode for crate::api::FaultCode {
                 crate::api::FaultCode::MethodNotFound => 3,
                 crate::api::FaultCode::App => 4,
                 crate::api::FaultCode::Unavailable => 5,
-                crate::api::FaultCode::Unknown => 6,
+                crate::api::FaultCode::NotServed => 6,
+                crate::api::FaultCode::Unknown => 7,
                 _ => {
                     unimplemented!("");
                 }

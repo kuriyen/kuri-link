@@ -9,7 +9,7 @@ import 'package:freezed_annotation/freezed_annotation.dart' hide protected;
 part 'api.freezed.dart';
 
 // These functions are ignored because they are not marked as `pub`: `bind`, `decode_args`, `from_core`, `new`, `other`, `parse`, `stream`, `unless_reset`
-// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `assert_fields_are_eq`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `eq`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `from`, `from`
+// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `assert_fields_are_eq`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `eq`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `from`, `from`, `from`
 
 /// A fresh device key for [`LinkNode::start_with_key`]: 32 bytes, the
 /// device's identity to every back end it pairs with. Keep it as a secret.
@@ -192,8 +192,15 @@ enum FaultCode {
   /// The method ran and failed.
   app,
 
-  /// A gateway answered, and no back end serves the app there now.
+  /// A gateway answered, and no back end serves the app there now. One did
+  /// before, so asking again later may help.
   unavailable,
+
+  /// The peer answered, and serves no app by that name, or none that speaks
+  /// this wire version: it does not say which. Never on the wire: this is how
+  /// a connection that was turned down reads. It comes before the peer has
+  /// proven its key, so tell the person, and do not forget the peer for it.
+  notServed,
 
   /// A code from a newer back end.
   unknown,
@@ -201,9 +208,9 @@ enum FaultCode {
 
 /// Why a request failed.
 class LinkError implements FrbException {
-  /// Set when the back end answered with a refusal or a failure. Absent when
-  /// the request never got an answer: a bad argument, an unreachable peer,
-  /// a broken stream.
+  /// Set when the back end answered with a refusal or a failure, or turned
+  /// the app down as one it does not serve. Absent when the request never got
+  /// an answer: a bad argument, an unreachable peer, a broken stream.
   final FaultCode? fault;
   final String message;
 
