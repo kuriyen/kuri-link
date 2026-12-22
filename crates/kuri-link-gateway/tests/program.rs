@@ -9,7 +9,7 @@ use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 
 use kuri_link::{
-    CallError, FaultCode, Methods, Node, NodeKey, PeerAddr, Registration, RelayUrl, Relays,
+    CallError, Error, FaultCode, Methods, Node, NodeKey, PeerAddr, Registration, RelayUrl, Relays,
     StreamError, Ticket, Value, STREAM_DENIED,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -1355,6 +1355,75 @@ async fn the_gateways_own_relay_carries_each_key_from_where_it_lives() {
         std::net::TcpListener::bind(&at).is_ok(),
         "the relay's address is free"
     );
+}
+
+/// A page whose browser keeps its key reaches the gateway through the
+/// gateway's own relay as a key of the moment, for as long as it is paired.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_page_whose_key_only_signs_is_carried_and_served_until_it_is_unpaired() {
+    let dir = Scratch::new();
+    let at = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .to_string();
+    let url: RelayUrl = format!("http://{at}").parse().unwrap();
+    let relay_arg = url.to_string();
+    let (_gateway, _) = start_with(&dir.0, &["--serve-relay", &at, "--relay", &relay_arg]);
+    let back_end_ticket = ticket(&dir.0, "back-end");
+    let back_end = Node::builder()
+        .relays(Relays::None)
+        .serve(
+            "echo",
+            Methods::new().typed("whoami", |caller, (): ()| async move {
+                Ok(caller.peer().map(|p| p.to_string()))
+            }),
+        )
+        .behind_gateway(back_end_ticket.addr.clone())
+        .bind()
+        .await
+        .unwrap();
+    back_end
+        .pair_gateway(&back_end_ticket)
+        .await
+        .expect("pairs");
+    let mut registration = back_end.registration().unwrap();
+    let registered = registration.wait_for(|r| *r == Registration::Registered);
+    tokio::time::timeout(Duration::from_secs(30), registered)
+        .await
+        .expect("registers in time")
+        .unwrap();
+
+    let key = NodeKey::generate();
+    let loaded = || Node::builder().identity(key.clone()).bind();
+    let page = loaded().await.unwrap();
+    let ticket = command(&dir.0, &["pair", "browser", "--all-apps", "--role", "page"]).unwrap();
+    let mut ticket: Ticket = ticket.trim().parse().unwrap();
+    // Through the relay alone, as from a page.
+    ticket.addr = PeerAddr::new(ticket.addr.id).with_relay(url);
+    let gateway = page.pair(&ticket).await.expect("pairs");
+    let id = key.public().to_string();
+    assert!(command(&dir.0, &["status"]).unwrap().contains(&id));
+    let echo = page.connect(gateway.clone(), "echo").await.unwrap();
+    let caller: Option<String> = echo.call_typed("whoami", &()).await.unwrap();
+    assert_eq!(caller.as_ref(), Some(&id));
+
+    command(&dir.0, &["unpair", &id]).unwrap();
+    let e = echo.call("whoami", Value::Null).await.unwrap_err();
+    assert!(
+        matches!(&e, CallError::Fault(f) if f.code == FaultCode::Denied),
+        "{e}"
+    );
+    let reloaded = loaded().await.unwrap();
+    let refused = reloaded.connect(gateway, "echo").await.unwrap_err();
+    assert!(
+        matches!(&refused, Error::Refused { fault, .. } if fault.code == FaultCode::Denied),
+        "{refused}"
+    );
+
+    for node in [page, reloaded, back_end] {
+        node.shutdown().await;
+    }
 }
 
 /// Setup keeps a ticket's name, asks the gateway whom it paired, and

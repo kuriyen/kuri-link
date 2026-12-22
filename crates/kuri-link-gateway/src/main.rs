@@ -57,13 +57,19 @@
 //! `iroh-relay` does not tell the gateway a connection's origin, so the
 //! gateway takes every key it asks about as a native client's, and a device
 //! bound to a web page's origin (`--origin`, below) is never carried by it.
+//! Nor is a web page whose browser keeps its key: it connects as another key
+//! and says so to the relay, which does not pass that on either.
 //!
 //! `--serve-relay ADDR` serves a relay from the gateway itself, on ADDR, as
 //! plain HTTP. It carries what `--relay-access` would, and sees each
 //! connection's `Origin` header besides, so it carries each key only from
 //! where it lives: a device bound to a web page's origin only from a browser
 //! on that origin; an app, a service's client, a back end and the gateway
-//! only from a native client, which names no origin. A web page on `https://`
+//! only from a native client, which names no origin. It also carries a web page
+//! whose browser keeps its key and gives it to no one: such a page connects as
+//! a key made for the visit, and shows a statement, signed by the paired key,
+//! that this one speaks for it. The gateway checks it, and carries the page
+//! where and while it would carry the paired key. A web page on `https://`
 //! reaches a relay only over TLS, so put a TLS proxy in front of ADDR (one
 //! that passes the `Origin` header on, as they do) and give its `https://`
 //! address with `--relay`, which the gateway's tickets then carry.
@@ -82,7 +88,7 @@
 //! ticket pairs from anywhere the relay reaches, so it is worth more to
 //! whoever sees it than a phone ticket shown at home; pass it as a secret,
 //! and in a link only after the `#`. The page is then listed among the
-//! phones.
+//! phones, by the key it paired, whichever key it connects as later.
 //!
 //! `--app` limits what the phone or browser that redeems the ticket may use,
 //! once paired, to the apps and methods named: `--app pub` allows every
@@ -206,7 +212,7 @@ use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::rt::{TokioIo, TokioTimer};
 use kuri_link::{
     Gateway, Given, Household, Member, Node, PairedAs, Pairing, PeerAddr, PeerId, PeerSet, Person,
-    Reach, RelayUrl, Relays, Role, Scope, Source, TicketState, WebOrigin,
+    Reach, RelayUrl, Relays, Role, Scope, Source, Statements, TicketState, WebOrigin,
 };
 use qrcode::render::unicode::Dense1x2;
 use qrcode::QrCode;
@@ -523,6 +529,7 @@ async fn serve(dir: &Path, options: Options) -> Result<(), String> {
         gateway: key.public(),
         phones: phones.clone(),
         back_ends: gateway.pairing().peers().clone(),
+        statements: Statements::new(key.public()),
     };
     // Served before the node binds, as the access checks below are
     // answered: the node connects to its relay at once.
@@ -1143,12 +1150,15 @@ fn agent_of(name: Person, words: &[&str]) -> Result<(Scope, PairedAs), String> {
 /// paired with it at the moment it asks, and the temporary key of a browser
 /// ticket still live; each only from where it lives (see
 /// [`PairedAs::reached_from`]). The gateway and the back ends are native, so
-/// never carried on a connection that names a web page's origin.
+/// never carried on a connection that names a web page's origin. And the key a
+/// web page connects as when its browser keeps the paired one, which it shows
+/// the paired one's statement for.
 #[derive(Clone)]
 struct Carried {
     gateway: PeerId,
     phones: Pairing,
     back_ends: PeerSet,
+    statements: Statements,
 }
 
 impl std::fmt::Debug for Carried {
@@ -1179,11 +1189,21 @@ impl iroh_relay::server::AccessControl for Carried {
             (Some(_), Some(_)) => return Access::Deny { reason: None },
         };
         if self.admits(&key, origin) {
-            Access::Allow
-        } else {
-            tracing::debug!(key = %key.fmt_short(), ?origin, "the relay may not carry this key");
-            Access::Deny { reason: None }
+            return Access::Allow;
         }
+        let paired = |identity: &PeerId| self.phones.peers().relays(identity, origin);
+        let spoken = request
+            .auth_token()
+            .map(|token| self.statements.carried(&key, &token, paired));
+        let reason = match spoken {
+            Some(Ok(_)) => return Access::Allow,
+            // Told only to who shows a statement: an older device, or none of
+            // ours, learns nothing.
+            Some(Err(e)) => Some(e.to_string()),
+            None => None,
+        };
+        tracing::debug!(key = %key.fmt_short(), ?origin, ?reason, "the relay may not carry this key");
+        Access::Deny { reason }
     }
 }
 
@@ -1445,7 +1465,9 @@ mod grant_tests {
 
 #[cfg(test)]
 mod relay_tests {
-    use super::Carried;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    use super::{Carried, Statements};
     use iroh_relay::server::{Access, AccessControl, ClientRequest};
     use kuri_link::{NodeKey, PairedAs, Pairing, PeerId, PeerSet, Role, Scope, WebOrigin};
 
@@ -1455,7 +1477,13 @@ mod relay_tests {
     }
 
     fn carries_bytes(carried: &Carried, key: &PeerId, origins: &[&[u8]]) -> bool {
-        let mut request = hyper::Request::builder().uri("/relay");
+        matches!(asked(carried, key, "/relay", origins), Access::Allow)
+    }
+
+    /// What the relay is told about a client that proved `key` and asked for
+    /// `uri`.
+    fn asked(carried: &Carried, key: &PeerId, uri: &str, origins: &[&[u8]]) -> Access {
+        let mut request = hyper::Request::builder().uri(uri);
         for origin in origins {
             let value = hyper::header::HeaderValue::from_bytes(origin).unwrap();
             request = request.header(hyper::header::ORIGIN, value);
@@ -1463,11 +1491,110 @@ mod relay_tests {
         let (parts, ()) = request.body(()).unwrap().into_parts();
         let id = iroh_base::EndpointId::from_bytes(key.as_bytes()).unwrap();
         let request = ClientRequest::new(id, Default::default(), parts);
-        let access = tokio::runtime::Builder::new_current_thread()
+        tokio::runtime::Builder::new_current_thread()
             .build()
             .unwrap()
-            .block_on(carried.on_connect(&request));
-        matches!(access, Access::Allow)
+            .block_on(carried.on_connect(&request))
+    }
+
+    /// How a browser shows the relay of `to` that `transport` speaks for
+    /// `identity`, for the hour from `from`.
+    fn shown(identity: &NodeKey, to: &PeerId, transport: &PeerId, from: u64) -> String {
+        shown_for(3600, identity, to, transport, from)
+    }
+
+    fn shown_for(
+        seconds: u64,
+        identity: &NodeKey,
+        to: &PeerId,
+        transport: &PeerId,
+        from: u64,
+    ) -> String {
+        let times = [from.to_be_bytes(), (from + seconds).to_be_bytes()].concat();
+        let signed = [
+            b"kuri-link/carry/v1\0".as_slice(),
+            to.as_bytes(),
+            identity.public().as_bytes(),
+            transport.as_bytes(),
+            &times,
+        ]
+        .concat();
+        let token = [
+            [1].as_slice(),
+            identity.public().as_bytes(),
+            &times,
+            &identity.sign(&signed),
+        ]
+        .concat();
+        let token = data_encoding::BASE64URL_NOPAD.encode(&token);
+        format!("/relay?token={token}")
+    }
+
+    /// A page whose browser keeps its key connects as another, and is carried
+    /// as the paired one would be: while that is paired, and from its origin.
+    #[test]
+    fn the_served_relay_carries_a_key_that_speaks_for_a_paired_one() {
+        let gateway = NodeKey::generate().public();
+        let carried = Carried {
+            gateway,
+            phones: Pairing::new(PeerSet::new()),
+            back_ends: PeerSet::new(),
+            statements: Statements::new(gateway),
+        };
+        let phones = carried.phones.peers();
+        let setup = NodeKey::generate();
+        let bound = PairedAs::Device {
+            role: Role::Setup,
+            person: None,
+            origin: Some(WebOrigin::new("https://setup.example").unwrap()),
+        };
+        phones
+            .insert_as(setup.public(), Scope::all(), bound)
+            .unwrap();
+        let back_end = NodeKey::generate();
+        carried.back_ends.insert(back_end.public()).unwrap();
+
+        let transport = NodeKey::generate().public();
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+        // The gateway may have started in the second that is running.
+        let now = now.as_secs() + 1;
+        let at_setup: &[&[u8]] = &[b"https://setup.example"];
+        let told =
+            |uri: &str, key: &PeerId, origins: &[&[u8]]| match asked(&carried, key, uri, origins) {
+                Access::Allow => Ok(()),
+                Access::Deny { reason } => Err(reason),
+            };
+        let by_setup = shown(&setup, &gateway, &transport, now);
+        assert_eq!(told(&by_setup, &transport, at_setup), Ok(()));
+
+        let refused = |uri: &str, key: &PeerId, origins: &[&[u8]], why: &str| {
+            let reason = told(uri, key, origins).expect_err(why);
+            let reason = reason.expect("whoever shows a statement is told");
+            assert!(reason.contains(why), "{reason}");
+        };
+        let elsewhere: &[&[u8]] = &[b"https://evil.example"];
+        refused(&by_setup, &transport, elsewhere, "not paired");
+        refused(&by_setup, &transport, &[], "not paired");
+        refused(&by_setup, &gateway, at_setup, "not signed");
+        let other = NodeKey::generate().public();
+        refused(&by_setup, &other, at_setup, "not signed");
+        let to_another = shown(&setup, &other, &transport, now);
+        refused(&to_another, &transport, at_setup, "not signed");
+        let from_before = shown(&setup, &gateway, &transport, now - 60);
+        refused(&from_before, &transport, at_setup, "clock ");
+        let short = shown_for(1, &setup, &gateway, &transport, now);
+        std::thread::sleep(std::time::Duration::from_secs(3));
+        refused(&short, &transport, at_setup, "clock ");
+        let stranger = shown(&NodeKey::generate(), &gateway, &transport, now);
+        refused(&stranger, &transport, at_setup, "not paired");
+        // Only devices live where a key only signs.
+        let by_back_end = shown(&back_end, &gateway, &transport, now);
+        refused(&by_back_end, &transport, &[], "not paired");
+        // Without one it is told nothing.
+        assert_eq!(told("/relay", &transport, at_setup), Err(None));
+
+        phones.remove(&setup.public()).unwrap();
+        refused(&by_setup, &transport, at_setup, "not paired");
     }
 
     #[test]
@@ -1479,6 +1606,7 @@ mod relay_tests {
             gateway,
             phones: Pairing::new(PeerSet::new()),
             back_ends: PeerSet::new(),
+            statements: Statements::new(gateway),
         };
         let phones = carried.phones.peers();
         let bound = PairedAs::Device {

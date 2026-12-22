@@ -26,5 +26,7 @@ tracing.workspace = true
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "registry", "std"] }
 
 [dev-dependencies]
-# For tests: the key type a relay's access check is given.
+# For tests: the key type a relay's access check is given, and how a statement
+# is written for it.
 iroh-base = "1.3"
+data-encoding.workspace = true

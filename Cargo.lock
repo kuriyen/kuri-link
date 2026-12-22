@@ -2006,6 +2006,7 @@ dependencies = [
 name = "kuri-link-gateway"
 version = "0.8.0"
 dependencies = [
+ "data-encoding",
  "http-body-util",
  "hyper",
  "hyper-util",
