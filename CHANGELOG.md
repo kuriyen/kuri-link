@@ -21,7 +21,16 @@ published, so an app with a Flutter front end depends on a tag.
   `KURI-LINK:` followed by base32. Peer files and tickets written by 0.1.0 still
   read in later releases.
 
-## Unreleased
+## 0.7.0 — 2026-12-22
+
+**Before upgrading a gateway:**
+
+- **Going back needs a copy of the peers file.** Once 0.7.0 has written it,
+  the file can hold `@role:`, `@service:` and `@origin:` words, and 0.6.0
+  refuses to start on a file that has them. Copy the gateway's directory
+  first.
+- **Scripts that pair a device must say what it may use:** `pair phone` and
+  `pair browser` are refused without `--app` or `--all-apps`.
 
 - **A device is paired with a role, and a service's client as the service.**
   `Pairing::issue_as` and `issue_with_key_as` take a `PairedAs`: a device
