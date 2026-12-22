@@ -648,31 +648,39 @@ impl PeerSet {
             .flatten()
     }
 
-    /// Whether `peer` is the device of a person the household says was
-    /// removed, so that nothing serves it though it is still paired.
-    pub(crate) fn removed(&self, peer: &PeerId) -> bool {
-        let Some(household) = &self.household else {
-            return false;
-        };
-        match self.read().holders.get(peer) {
-            Some(PairedAs::Device {
-                person: Some(person),
-                ..
-            }) => household.removed(person),
+    /// Whether `peer` is paired, and not the device of a person the
+    /// household says was removed, which nothing serves though it is still
+    /// paired. Read at once, so an unpairing meanwhile admits no one.
+    pub(crate) fn stands(&self, peer: &PeerId) -> bool {
+        self.stands_in(&self.read(), peer)
+    }
+
+    fn stands_in(&self, inner: &Inner, peer: &PeerId) -> bool {
+        let removed = match (&self.household, inner.holders.get(peer)) {
+            (
+                Some(household),
+                Some(PairedAs::Device {
+                    person: Some(person),
+                    ..
+                }),
+            ) => household.removed(person),
             _ => false,
-        }
+        };
+        inner.peers.contains_key(peer) && !removed
     }
 
     /// Whether `peer` is admitted, to `method` of `app`, as the authorizer
     /// would: no device is while the household is held, nor a removed
     /// person's at all.
     pub fn allows(&self, peer: &PeerId, app: &str, method: &str) -> bool {
-        let removed = self.removed(peer);
         let inner = self.read();
+        // Asked before whether the person was removed: setup's copy ends the
+        // hold and says who was removed at once, so a device it removes is
+        // seen as held or as removed, never as neither.
         let held = self.household.as_ref().is_some_and(Household::held)
             && !matches!(inner.holders.get(peer), Some(PairedAs::Service(_)));
         !held
-            && !removed
+            && self.stands_in(&inner, peer)
             && inner
                 .peers
                 .get(peer)
@@ -680,11 +688,12 @@ impl PeerSet {
     }
 
     /// Whether a relay may carry `peer` on a connection whose `Origin`
-    /// header said `origin`, or that had none: whether it is admitted, and
-    /// reached from there as [`PairedAs::reached_from`] says.
+    /// header said `origin`, or that had none: whether it is paired, not a
+    /// removed person's, and reached from there as
+    /// [`PairedAs::reached_from`] says.
     pub fn relays(&self, peer: &PeerId, origin: Option<&str>) -> bool {
         let inner = self.read();
-        inner.peers.contains_key(peer)
+        self.stands_in(&inner, peer)
             && inner
                 .holders
                 .get(peer)

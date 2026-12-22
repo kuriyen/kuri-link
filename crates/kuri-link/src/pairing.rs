@@ -585,9 +585,7 @@ impl Authorizer for Pairing {
             // already paired may call the door without one, and keeps its own.
             match ticket.filter(|(_, ticket)| ticket.temporary != Some(req.peer)) {
                 Some((token, ticket)) => Ok(scope_claims(&ticket, ticket_id(&token))),
-                None if self.peers.contains(&req.peer) && !self.peers.removed(&req.peer) => {
-                    Ok(Value::Null)
-                }
+                None if self.peers.stands(&req.peer) => Ok(Value::Null),
                 None => Err(not_paired(&req.peer)),
             }
         };
@@ -1292,6 +1290,9 @@ mod tests {
             assert!(door(&pairing, bo, method, &[]).is_none(), "{method}");
             assert!(door(&pairing, ana, method, &[]).is_some(), "{method}");
         }
+        // Nor does the home's relay carry it.
+        assert!(!pairing.peers().relays(&bo, None));
+        assert!(pairing.peers().relays(&ana, None));
     }
 
     #[test]
