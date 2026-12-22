@@ -23,6 +23,8 @@ published, so an app with a Flutter front end depends on a tag.
 
 ## Unreleased
 
+## 0.8.0 — 2026-12-22
+
 - **A program that acts for a person can be paired as an agent.**
   `PairedAs::Agent { name, acts_for }`, on the gateway `pair agent NAME
   --person WHO --app ...`. Its requests claim `{"agent": NAME, "for": WHO,
