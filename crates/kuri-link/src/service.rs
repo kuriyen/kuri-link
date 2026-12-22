@@ -7,45 +7,10 @@ use std::sync::Arc;
 use ciborium::Value;
 use serde::de::DeserializeOwned;
 use serde::Serialize;
-use tokio::io::{AsyncRead, AsyncWrite};
 
 use crate::hooks::Caller;
+use crate::stream::Duplex;
 use crate::BoxFuture;
-
-/// Both directions of an `open` stream, after the server accepted it.
-///
-/// The same type whether the back end is a peer (a QUIC stream) or linked
-/// into this process (an in-memory pipe). Shutting down `send` is end-of-stream
-/// for the other side's `recv`.
-pub struct Duplex {
-    pub send: Box<dyn AsyncWrite + Send + Unpin>,
-    pub recv: Box<dyn AsyncRead + Send + Unpin>,
-}
-
-impl std::fmt::Debug for Duplex {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("Duplex")
-    }
-}
-
-impl Duplex {
-    /// An in-memory pair: what one end writes, the other reads.
-    pub(crate) fn pipe(buffer: usize) -> (Duplex, Duplex) {
-        let (a, b) = tokio::io::duplex(buffer);
-        let (a_recv, a_send) = tokio::io::split(a);
-        let (b_recv, b_send) = tokio::io::split(b);
-        (
-            Duplex {
-                send: Box::new(a_send),
-                recv: Box::new(a_recv),
-            },
-            Duplex {
-                send: Box::new(b_send),
-                recv: Box::new(b_recv),
-            },
-        )
-    }
-}
 
 /// A method's failure, as the application reports it.
 #[derive(Debug, Clone, thiserror::Error)]

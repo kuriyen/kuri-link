@@ -23,8 +23,8 @@ A `Client` wraps one of two transports:
 | Peer | `Node::connect(addr, app)` over iroh | the server's `Authorizer`, per request | a phone reaching a back end at home; two processes on one host (loopback) |
 
 Both satisfy the same contract, enforced by one test suite run against each:
-identical results, identical `Fault` codes, `open` streams with identical
-end-of-stream behaviour. Two processes on the same host use the peer path over
+identical results, identical `Fault` codes, `open` streams that end alike,
+cleanly or with an error. Two processes on the same host use the peer path over
 loopback rather than a local socket, so the key check still applies across a
 process or sandbox boundary.
 
@@ -60,6 +60,41 @@ addr:  C→S Header{v:1, op:"open", method:"kuri-link.addr", cred?} [FIN]
   request's credential, so the authorizer decides as for any method, and
   decides again before each change is sent. A back end from before this method
   answers `no_such_method`, and the client stops asking.
+
+### How a stream ends
+
+Each direction of an `open` stream ends on its own, and the end that reads can
+tell a stream that is whole from one that was cut short:
+
+- **Cleanly**, with QUIC's FIN: the sender shut it down, and what was read is
+  everything.
+- **With an error**, with QUIC's RESET_STREAM and a code: the sender gave up.
+  Reads fail, and so does every later one. What was sent before may be lost.
+- **From the reading side**, with QUIC's STOP_SENDING and a code: the reader
+  wants no more, and writes fail.
+
+A gateway passes each end on as it came, with the same code; in process, the
+in-memory pipe ends the same three ways.
+
+```
+code  0  dropped   the reader let go of its half; no reason given
+      1  failed    what served the stream panicked
+      2  broken    the gateway lost the connection to the other end
+  3..15            Kuri Link's own, for later
+  16..             the application's
+```
+
+A code says why; that the stream did not end cleanly is what counts, and any
+peer sees that much, since these are QUIC's own frames and no wire change:
+
+| | sees |
+|---|---|
+| either end, through a gateway from before the codes | an error with code 2 whatever the code was, and a reader's stop only once there is more to write to it |
+
+A reset can overtake what was sent before it, also the frame that accepted the
+stream. A client that asked for a stream and is told only that it was reset
+takes it for one that was accepted and failed, as it does in process, unless
+the code is 2: a gateway that lost the back end cannot know.
 
 ### Why CBOR maps with named keys
 

@@ -56,6 +56,7 @@ mod relay_tls;
 mod reply_addr;
 mod rt;
 mod service;
+mod stream;
 mod uplink;
 mod wire;
 
@@ -85,7 +86,10 @@ pub use peers::{
     PairedAs, PairedAsError, PeerSet, Person, PersonError, Role, RoleError, Scope, ScopeError,
     WebOrigin, WebOriginError, MAX_PERSON, PERSON_MARK, ROLES,
 };
-pub use service::{from_value, to_value, AppError, Duplex, Methods, OpenHandler, Service};
+pub use service::{from_value, to_value, AppError, Methods, OpenHandler, Service};
+pub use stream::{
+    Duplex, RecvHalf, SendHalf, StreamError, STREAM_BROKEN, STREAM_DROPPED, STREAM_FAILED,
+};
 pub use uplink::Registration;
 pub use wire::{Fault, FaultCode, WireError, DEFAULT_MAX_FRAME, WIRE_VERSION};
 

@@ -31,7 +31,8 @@ use crate::gateway::{Acceptor, Gateway, GATEWAY_APP};
 use crate::hooks::{AuthRequest, Authorizer, Caller, DenyAll, Origin, Waker};
 use crate::pairing::{Pairing, PAIR_APP};
 use crate::portmap::{is_global, is_public, PortMapper};
-use crate::service::{from_value, to_value, AppError, Duplex, Service};
+use crate::service::{from_value, to_value, AppError, Service};
+use crate::stream::{code_of, Duplex, STREAM_BROKEN};
 use crate::uplink::{Registration, Uplink};
 use crate::wire::{
     read_frame, write_frame, Fault, FaultCode, Header, Op, Reply, WireError, DEFAULT_MAX_FRAME,
@@ -1472,19 +1473,36 @@ impl Client {
                         .await
                         .map_err(|e| WireError::Stream(e.to_string()))?;
                     write_frame(&mut send, &header, max_frame).await?;
-                    let reply = read_frame::<Reply>(&mut recv, max_frame).await?;
-                    Ok((send, recv, reply))
+                    match read_frame::<Reply>(&mut recv, max_frame).await {
+                        Ok(reply) => Ok((send, recv, Ok(reply))),
+                        Err(e) => match reset_with(&mut recv) {
+                            Some(code) => Ok((send, recv, Err(code))),
+                            None => Err(e),
+                        },
+                    }
                 })
                 .await?;
                 match reply {
-                    Reply::Ok(_) => Ok(Duplex {
-                        send: Box::new(send),
-                        recv: Box::new(recv),
-                    }),
-                    Reply::Err(fault) => Err(fault.into()),
+                    Ok(Reply::Ok(_)) => Ok(Duplex::quic(send, recv)),
+                    Ok(Reply::Err(fault)) => Err(fault.into()),
+                    // Only a stream that was accepted is reset; one refused
+                    // ends with the fault. The reset overtook the acceptance,
+                    // so this is a stream that failed at once, which is how a
+                    // back end in this process shows it.
+                    Err(code) => Ok(Duplex::quic_reset(send, recv, code)),
                 }
             }
         }
+    }
+}
+
+/// The code `recv` was reset with, if that is why a read just failed. A
+/// gateway that lost the back end cannot tell whether the stream had been
+/// accepted, so its code does not count.
+fn reset_with(recv: &mut iroh::endpoint::RecvStream) -> Option<u32> {
+    match n0_future::future::now_or_never(recv.received_reset()) {
+        Some(Ok(Some(code))) => Some(code_of(code)).filter(|code| *code != STREAM_BROKEN),
+        _ => None,
     }
 }
 
@@ -1684,11 +1702,7 @@ pub(crate) async fn dispatch(
         {
             Ok(run) => {
                 write_frame(&mut send, &Reply::Ok(Value::Null), max).await?;
-                run(Duplex {
-                    send: Box::new(send),
-                    recv: Box::new(recv),
-                })
-                .await;
+                run(Duplex::quic(send, recv)).await;
                 Ok(())
             }
             Err(e) => refuse(&mut send, fault_of(e), max).await,

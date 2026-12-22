@@ -18,7 +18,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use ciborium::Value;
-use iroh::endpoint::{Connection, Incoming, RecvStream, SendStream, VarInt};
+use iroh::endpoint::{Connection, Incoming, ReadError, RecvStream, SendStream, VarInt, WriteError};
 use iroh::protocol::ProtocolHandler;
 use iroh::Endpoint;
 use n0_future::task::JoinSet;
@@ -30,6 +30,7 @@ use crate::hooks::{AuthRequest, Caller};
 use crate::node::{refuse, AppHandler, Target};
 use crate::pairing::{Pairing, PAIR_APP};
 use crate::peers::{write_atomically, PeerSet};
+use crate::stream::STREAM_BROKEN;
 use crate::wire::{write_frame, Fault, FaultCode, Header, WireError, WIRE_VERSION};
 
 /// The application a gateway serves for its back ends (ALPN
@@ -54,13 +55,12 @@ const MAX_APP_NAME: usize = 200;
 /// is unpaired.
 const UNPAIRED: u32 = 1;
 
-/// The code a forwarded stream's half is reset with when the other half
-/// failed.
-const BROKEN: u32 = 2;
-
 /// The code a gateway closes a back end's older connection with once the back
 /// end registers on a new one.
 const SUPERSEDED: u32 = 3;
+
+/// How much of a forwarded stream is copied at a time, in each direction.
+const COPY_BUFFER: usize = 8 * 1024;
 
 /// A home's gateway: the back ends it admits, and which of them serves each
 /// application.
@@ -410,7 +410,7 @@ impl Gateway {
         header.caller = Some(serde_bytes::ByteBuf::from(phone.as_bytes().to_vec()));
         header.claims = Some(caller.claims).filter(|claims| *claims != Value::Null);
         if write_frame(&mut to_send, &header, max).await.is_err() {
-            let _ = to_send.reset(VarInt::from_u32(BROKEN));
+            let _ = to_send.reset(VarInt::from_u32(STREAM_BROKEN));
             return refuse(&mut send, unavailable(), max).await;
         }
         let (up, down) =
@@ -506,17 +506,63 @@ fn app_names(args: Value) -> Result<Vec<String>, Fault> {
     Ok(apps.into_iter().collect())
 }
 
-/// Copies `from` into `to` until `from` finishes, then finishes `to`. If
-/// either side fails, resets `to` and stops `from`, so that the failure
-/// reaches both ends instead of reading as a clean end.
+/// Copies `from` into `to` until `from` ends, and ends `to` as it ended:
+/// cleanly, or reset with the same code. When the reader of `to` stops, stops
+/// `from` with its code. When either connection is lost, the end that is left
+/// hears [`STREAM_BROKEN`].
 async fn pipe(from: &mut RecvStream, to: &mut SendStream) -> Result<(), WireError> {
-    match tokio::io::copy(from, to).await {
-        Ok(_) => to.finish().map_err(|e| WireError::Stream(e.to_string())),
-        Err(e) => {
-            let _ = to.reset(VarInt::from_u32(BROKEN));
-            let _ = from.stop(VarInt::from_u32(BROKEN));
-            Err(WireError::Stream(e.to_string()))
-        }
+    let cut = match copy(from, to).await {
+        Ok(()) => return to.finish().map_err(|e| WireError::Stream(e.to_string())),
+        Err(cut) => cut,
+    };
+    let code = match &cut {
+        Cut::Reset(code) | Cut::Stopped(code) => *code,
+        Cut::Lost(_) => VarInt::from_u32(STREAM_BROKEN),
+    };
+    // One of the two has ended already, and ignores this.
+    let _ = to.reset(code);
+    let _ = from.stop(code);
+    Err(WireError::Stream(cut.to_string()))
+}
+
+/// Why a stream was not copied to its end.
+#[derive(Debug, thiserror::Error)]
+enum Cut {
+    #[error("the sending end reset it with code {0}")]
+    Reset(VarInt),
+    #[error("the reading end stopped it with code {0}")]
+    Stopped(VarInt),
+    #[error("{0}")]
+    Lost(String),
+}
+
+async fn copy(from: &mut RecvStream, to: &mut SendStream) -> Result<(), Cut> {
+    // A reader that stops, or is gone, is noticed also while there is nothing
+    // to copy, which may be for long.
+    let mut stopped = std::pin::pin!(to.stopped());
+    let mut buf = vec![0; COPY_BUFFER];
+    loop {
+        let read = tokio::select! {
+            read = from.read(&mut buf) => read,
+            stopped = &mut stopped => {
+                return Err(match stopped {
+                    Ok(Some(code)) => Cut::Stopped(code),
+                    Ok(None) => Cut::Lost("closed".into()),
+                    Err(e) => Cut::Lost(e.to_string()),
+                });
+            }
+        };
+        let read = read.map_err(|e| match e {
+            ReadError::Reset(code) => Cut::Reset(code),
+            e => Cut::Lost(e.to_string()),
+        })?;
+        let Some(n) = read else {
+            return Ok(());
+        };
+        to.write_all(&buf[..n]).await.map_err(|e| match e {
+            WriteError::Stopped(code) => Cut::Stopped(code),
+            e => Cut::Lost(e.to_string()),
+        })?;
     }
 }
 

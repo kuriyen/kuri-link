@@ -7,8 +7,10 @@ use std::path::PathBuf;
 use std::str::FromStr;
 
 use flutter_rust_bridge::frb;
-use kuri_link::{CallError, Node, NodeKey, PeerId, RelayUrl, Relays, Ticket, Value};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use kuri_link::{
+    CallError, Node, NodeKey, PeerId, RecvHalf, RelayUrl, Relays, SendHalf, Ticket, Value,
+};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::Mutex;
 
 /// How to reach a peer: its key, plus any addresses known out of band.
@@ -424,8 +426,8 @@ fn decode_args(args_cbor: &[u8]) -> Result<Value, LinkError> {
 /// Both directions of an opened method. Writing and reading can run at the
 /// same time; [`LinkStream::finish`] ends what this side sends.
 pub struct LinkStream {
-    send: Mutex<Box<dyn AsyncWrite + Send + Unpin>>,
-    recv: Mutex<Box<dyn AsyncRead + Send + Unpin>>,
+    send: Mutex<Box<dyn SendHalf>>,
+    recv: Mutex<Box<dyn RecvHalf>>,
 }
 
 impl LinkStream {

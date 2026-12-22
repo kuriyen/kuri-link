@@ -108,6 +108,7 @@ pub extern "C" fn my_app_register() {
 `Methods` has three kinds of method: `unary` takes and returns CBOR values,
 `typed` converts arguments and result through serde, and `duplex` takes over
 a raw byte stream once it accepts. `examples/echo/src/lib.rs` has one of each.
+How a stream ends is in [Streams](#streams).
 
 - An app with no in-process back end still needs a library that exports the
   bindings: the crate above without `register_local` does, and so does
@@ -306,6 +307,28 @@ answered:
 | `unsupportedVersion` | The back end does not speak this wire version. |
 | `unknown` | A code from a newer back end. |
 | `null` | No answer came: a bad argument on this side, an unreachable back end, a broken stream. |
+
+### Streams
+
+A stream has two directions, and each ends on its own: cleanly, when its
+sender shuts it down (`send.shutdown()`, `finish()` in Dart), or with an error,
+which makes the other side's reads fail instead of coming to an end. So a
+reader that comes to the end has everything.
+
+- **A side that gives up says so.** `io.reset(code)` ends both directions
+  with an error; `send.reset(code)` and `recv.stop(code)` one of them. Dropping
+  a stream ends it cleanly, which the other side takes for the whole. Codes
+  0 to 15 are Kuri Link's own, and yours start at 16.
+- **A failed read or write says why** in `StreamError::of(&error)`: `Reset` or
+  `Stopped`, with the code. It is `None` when no one ended the stream, as when
+  the connection was lost.
+- **A method that waits for something else than its stream,** such as news to
+  pass on, waits for its caller to leave as well: `io.send.closed()`, in a
+  `select!` with the news. Otherwise it goes on until there is something to
+  write, long after the caller has gone.
+
+`Duplex::pipe` makes a stream in memory that ends the same ways, to test a
+method with.
 
 ## 4. Serve it from another device
 

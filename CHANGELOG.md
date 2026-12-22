@@ -30,6 +30,21 @@ published, so an app with a Flutter front end depends on a tag.
   as any node's do. So a back end that also calls through its gateway needs
   one node, not a second one with the same key.
 
+- **A stream can end with an error.** One that broke off used to read as a
+  clean end, so half a file looked like a whole one. `Duplex::reset(code)`
+  ends a stream with an error on the other side; `SendHalf::reset` and
+  `RecvHalf::stop` end one direction of it. A read or a write that fails for
+  it says so in `StreamError::of`, with the code. The same holds in process,
+  to a peer, and through a gateway both ways, which passes codes on
+  unchanged. `SendHalf::closed` waits until the other side reads no more, for
+  a method that has nothing to write just then. `Duplex::pipe`, a stream in
+  memory that ends the same ways, is public now.
+- **Breaking:** `Duplex`'s halves are `Box<dyn SendHalf>` and
+  `Box<dyn RecvHalf>`, which read, write and pass for what they were. Code
+  that makes a `Duplex` of a reader and a writer of its own type implements
+  the two traits for them; tokio's halves have them, without a way to tell the
+  other side of an error.
+
 ## 0.8.0 — 2026-12-22
 
 - **A program that acts for a person can be paired as an agent.**
