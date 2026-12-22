@@ -223,8 +223,8 @@ void main() {
   test(
     'a node started with a key it was handed is that key\'s device',
     () async {
-      // How a web page starts its node: it keeps the key, not a file. The
-      // paired device's key file holds the same 32 bytes.
+      // For an app that keeps the key itself, not in a file. The paired
+      // device's key file holds the same 32 bytes.
       final key = await File('${dir.path}/device.key').readAsBytes();
       final keyed = await LinkNode.startWithKey(key: key, relays: []);
       expect(keyed.id(), node.id());
@@ -248,6 +248,18 @@ void main() {
       );
     },
   );
+
+  test('only a web page has a browser that keeps its key', () async {
+    final message = throwsA(
+      isA<LinkError>()
+          .having((e) => e.fault, 'fault', null)
+          .having((e) => e.message, 'message', contains('web page')),
+    );
+    await expectLater(pairWebPage(name: 'page', ticket: ticket), message);
+    await expectLater(LinkNode.startInWebPage(name: 'page'), message);
+    await expectLater(webKeyId(name: 'page'), message);
+    await expectLater(forgetWebKey(name: 'page'), message);
+  });
 
   test('a ticket pairs one device', () async {
     final other = await LinkNode.start(

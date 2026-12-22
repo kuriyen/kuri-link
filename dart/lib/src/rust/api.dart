@@ -9,11 +9,38 @@ import 'package:freezed_annotation/freezed_annotation.dart' hide protected;
 part 'api.freezed.dart';
 
 // These functions are ignored because they are not marked as `pub`: `bind`, `decode_args`, `from_core`, `new`, `other`, `parse`, `stream`, `unless_reset`
-// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `assert_fields_are_eq`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `eq`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `from`, `from`, `from`
+// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `assert_fields_are_eq`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `eq`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `from`, `from`, `from`, `from`
 
 /// A fresh device key for [`LinkNode::start_with_key`]: 32 bytes, the
 /// device's identity to every back end it pairs with. Keep it as a secret.
 Uint8List newKey() => KuriLinkLib.instance.api.crateApiNewKey();
+
+/// Pairs this web page with the back end that issued `ticket`, as a new
+/// device: the browser makes its key, keeps it as `name`, and gives its bytes
+/// to no one, this page included. Returns the back end's address: keep it, and
+/// start the page's node with [`LinkNode::start_in_web_page`], now and at each
+/// later visit.
+///
+/// `ticket` is one for a browser (`kuri-link-gateway pair browser`). A key
+/// already kept as `name` is replaced once the new one is paired, and stays
+/// paired where it was: unpair it there. Keys are kept for the page's origin,
+/// so pages of one origin share them by their names.
+///
+/// Only in a web page, one on `https://` or on `localhost`, in a browser that
+/// has Ed25519 in WebCrypto.
+Future<PeerAddr> pairWebPage({required String name, required String ticket}) =>
+    KuriLinkLib.instance.api.crateApiPairWebPage(name: name, ticket: ticket);
+
+/// The public key of the device whose key this page's browser keeps as `name`;
+/// `None` if it keeps none, as before pairing, and after the site's data was
+/// cleared.
+Future<String?> webKeyId({required String name}) =>
+    KuriLinkLib.instance.api.crateApiWebKeyId(name: name);
+
+/// Removes the key this page's browser keeps as `name`, if any. The back end
+/// still admits it: unpair it there.
+Future<void> forgetWebKey({required String name}) =>
+    KuriLinkLib.instance.api.crateApiForgetWebKey(name: name);
 
 /// The back end a pairing ticket names, read without redeeming the ticket.
 /// An app starts its node with the relays listed here before it pairs, so the
@@ -100,6 +127,7 @@ abstract class LinkNode implements RustOpaqueInterface {
   Future<PeerAddr> pair({required String ticket});
 
   /// The relays this node started with, in the form a `PeerAddr` lists them.
+  /// None for a web page's node, which uses those of each back end.
   List<String> relays();
 
   /// Closes the node. Its key stays in its file, so a node started again
@@ -125,10 +153,36 @@ abstract class LinkNode implements RustOpaqueInterface {
     localDiscovery: localDiscovery,
   );
 
+  /// Starts a web page's node as the device that [`pair_web_page`] paired,
+  /// whose key the page's browser keeps as `name`. Fails if none is kept
+  /// there: see [`web_key_id`].
+  ///
+  /// The node connects as a key of its own, new each time, which it never
+  /// writes down, and shows the back end a statement signed by the browser
+  /// that it speaks for the device. The node renews it by itself while a
+  /// connection is in use, streams included. `statement_seconds` is how long
+  /// one holds, and so how long a connection can outlive the page: 2 to 600,
+  /// and 600 when not given.
+  ///
+  /// It takes no relays: it reaches each back end through those in the back
+  /// end's address. Behind a gateway, that takes the relay the gateway
+  /// serves itself (`--serve-relay`), and a gateway of this release or
+  /// later.
+  static Future<LinkNode> startInWebPage({
+    required String name,
+    int? statementSeconds,
+  }) => KuriLinkLib.instance.api.crateApiLinkNodeStartInWebPage(
+    name: name,
+    statementSeconds: statementSeconds,
+  );
+
   /// Starts a node with `key`, 32 bytes from [`new_key`], which the caller
-  /// keeps. For a platform with no file of its own to keep it in, such as a
-  /// web page. A page reaches its back end through relays only, and finds
+  /// keeps. For a platform with no file of its own to keep it in. It finds
   /// nothing by mDNS, so there is no `local_discovery` here.
+  ///
+  /// In a web page use [`LinkNode::start_in_web_page`] instead: any code
+  /// that runs in the page can read these bytes wherever the page keeps
+  /// them, and be the device from then on, anywhere.
   static Future<LinkNode> startWithKey({
     required List<int> key,
     required List<String> relays,

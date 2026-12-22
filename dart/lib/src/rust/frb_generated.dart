@@ -66,7 +66,7 @@ class KuriLinkLib
   String get codegenVersion => '2.13.0';
 
   @override
-  int get rustContentHash => -1346040789;
+  int get rustContentHash => -316579965;
 
   static const kDefaultExternalLibraryLoaderConfig =
       ExternalLibraryLoaderConfig(
@@ -133,6 +133,11 @@ abstract class KuriLinkLibApi extends BaseApi {
     bool? localDiscovery,
   });
 
+  Future<LinkNode> crateApiLinkNodeStartInWebPage({
+    required String name,
+    int? statementSeconds,
+  });
+
   Future<LinkNode> crateApiLinkNodeStartWithKey({
     required List<int> key,
     required List<String> relays,
@@ -157,11 +162,20 @@ abstract class KuriLinkLibApi extends BaseApi {
     required List<int> data,
   });
 
+  Future<void> crateApiForgetWebKey({required String name});
+
   Uint8List crateApiNewKey();
 
   Future<LinkClient> crateApiOpenLocal({required String app});
 
+  Future<PeerAddr> crateApiPairWebPage({
+    required String name,
+    required String ticket,
+  });
+
   PeerAddr crateApiTicketBackEnd({required String ticket});
+
+  Future<String?> crateApiWebKeyId({required String name});
 
   RustArcIncrementStrongCountFnType
   get rust_arc_increment_strong_count_BackEndUpdates;
@@ -700,6 +714,42 @@ class KuriLinkLibApiImpl extends KuriLinkLibApiImplPlatform
   );
 
   @override
+  Future<LinkNode> crateApiLinkNodeStartInWebPage({
+    required String name,
+    int? statementSeconds,
+  }) {
+    return handler.executeNormal(
+      NormalTask(
+        callFfi: (port_) {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          sse_encode_String(name, serializer);
+          sse_encode_opt_box_autoadd_u_32(statementSeconds, serializer);
+          pdeCallFfi(
+            generalizedFrbRustBinding,
+            serializer,
+            funcId: 16,
+            port: port_,
+          );
+        },
+        codec: SseCodec(
+          decodeSuccessData:
+              sse_decode_Auto_Owned_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerLinkNode,
+          decodeErrorData: sse_decode_link_error,
+        ),
+        constMeta: kCrateApiLinkNodeStartInWebPageConstMeta,
+        argValues: [name, statementSeconds],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiLinkNodeStartInWebPageConstMeta =>
+      const TaskConstMeta(
+        debugName: "LinkNode_start_in_web_page",
+        argNames: ["name", "statementSeconds"],
+      );
+
+  @override
   Future<LinkNode> crateApiLinkNodeStartWithKey({
     required List<int> key,
     required List<String> relays,
@@ -713,7 +763,7 @@ class KuriLinkLibApiImpl extends KuriLinkLibApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 16,
+            funcId: 17,
             port: port_,
           );
         },
@@ -748,7 +798,7 @@ class KuriLinkLibApiImpl extends KuriLinkLibApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 17,
+            funcId: 18,
             port: port_,
           );
         },
@@ -783,7 +833,7 @@ class KuriLinkLibApiImpl extends KuriLinkLibApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 18,
+            funcId: 19,
             port: port_,
           );
         },
@@ -816,7 +866,7 @@ class KuriLinkLibApiImpl extends KuriLinkLibApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 19,
+            funcId: 20,
             port: port_,
           );
         },
@@ -854,7 +904,7 @@ class KuriLinkLibApiImpl extends KuriLinkLibApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 20,
+            funcId: 21,
             port: port_,
           );
         },
@@ -891,7 +941,7 @@ class KuriLinkLibApiImpl extends KuriLinkLibApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 21,
+            funcId: 22,
             port: port_,
           );
         },
@@ -912,12 +962,40 @@ class KuriLinkLibApiImpl extends KuriLinkLibApiImplPlatform
   );
 
   @override
+  Future<void> crateApiForgetWebKey({required String name}) {
+    return handler.executeNormal(
+      NormalTask(
+        callFfi: (port_) {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          sse_encode_String(name, serializer);
+          pdeCallFfi(
+            generalizedFrbRustBinding,
+            serializer,
+            funcId: 23,
+            port: port_,
+          );
+        },
+        codec: SseCodec(
+          decodeSuccessData: sse_decode_unit,
+          decodeErrorData: sse_decode_link_error,
+        ),
+        constMeta: kCrateApiForgetWebKeyConstMeta,
+        argValues: [name],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiForgetWebKeyConstMeta =>
+      const TaskConstMeta(debugName: "forget_web_key", argNames: ["name"]);
+
+  @override
   Uint8List crateApiNewKey() {
     return handler.executeSync(
       SyncTask(
         callFfi: () {
           final serializer = SseSerializer(generalizedFrbRustBinding);
-          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 22)!;
+          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 24)!;
         },
         codec: SseCodec(
           decodeSuccessData: sse_decode_list_prim_u_8_strict,
@@ -943,7 +1021,7 @@ class KuriLinkLibApiImpl extends KuriLinkLibApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 23,
+            funcId: 25,
             port: port_,
           );
         },
@@ -963,13 +1041,47 @@ class KuriLinkLibApiImpl extends KuriLinkLibApiImplPlatform
       const TaskConstMeta(debugName: "open_local", argNames: ["app"]);
 
   @override
+  Future<PeerAddr> crateApiPairWebPage({
+    required String name,
+    required String ticket,
+  }) {
+    return handler.executeNormal(
+      NormalTask(
+        callFfi: (port_) {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          sse_encode_String(name, serializer);
+          sse_encode_String(ticket, serializer);
+          pdeCallFfi(
+            generalizedFrbRustBinding,
+            serializer,
+            funcId: 26,
+            port: port_,
+          );
+        },
+        codec: SseCodec(
+          decodeSuccessData: sse_decode_peer_addr,
+          decodeErrorData: sse_decode_link_error,
+        ),
+        constMeta: kCrateApiPairWebPageConstMeta,
+        argValues: [name, ticket],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiPairWebPageConstMeta => const TaskConstMeta(
+    debugName: "pair_web_page",
+    argNames: ["name", "ticket"],
+  );
+
+  @override
   PeerAddr crateApiTicketBackEnd({required String ticket}) {
     return handler.executeSync(
       SyncTask(
         callFfi: () {
           final serializer = SseSerializer(generalizedFrbRustBinding);
           sse_encode_String(ticket, serializer);
-          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 24)!;
+          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 27)!;
         },
         codec: SseCodec(
           decodeSuccessData: sse_decode_peer_addr,
@@ -984,6 +1096,34 @@ class KuriLinkLibApiImpl extends KuriLinkLibApiImplPlatform
 
   TaskConstMeta get kCrateApiTicketBackEndConstMeta =>
       const TaskConstMeta(debugName: "ticket_back_end", argNames: ["ticket"]);
+
+  @override
+  Future<String?> crateApiWebKeyId({required String name}) {
+    return handler.executeNormal(
+      NormalTask(
+        callFfi: (port_) {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          sse_encode_String(name, serializer);
+          pdeCallFfi(
+            generalizedFrbRustBinding,
+            serializer,
+            funcId: 28,
+            port: port_,
+          );
+        },
+        codec: SseCodec(
+          decodeSuccessData: sse_decode_opt_String,
+          decodeErrorData: sse_decode_link_error,
+        ),
+        constMeta: kCrateApiWebKeyIdConstMeta,
+        argValues: [name],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiWebKeyIdConstMeta =>
+      const TaskConstMeta(debugName: "web_key_id", argNames: ["name"]);
 
   RustArcIncrementStrongCountFnType
   get rust_arc_increment_strong_count_BackEndUpdates => wire
@@ -1263,6 +1403,12 @@ class KuriLinkLibApiImpl extends KuriLinkLibApiImplPlatform
   Uint8List dco_decode_list_prim_u_8_strict(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     return raw as Uint8List;
+  }
+
+  @protected
+  String? dco_decode_opt_String(dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    return raw == null ? null : dco_decode_String(raw);
   }
 
   @protected
@@ -1646,6 +1792,17 @@ class KuriLinkLibApiImpl extends KuriLinkLibApiImplPlatform
     // Codec=Sse (Serialization based), see doc to use other codecs
     var len_ = sse_decode_i_32(deserializer);
     return deserializer.buffer.getUint8List(len_);
+  }
+
+  @protected
+  String? sse_decode_opt_String(SseDeserializer deserializer) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+
+    if (sse_decode_bool(deserializer)) {
+      return (sse_decode_String(deserializer));
+    } else {
+      return null;
+    }
   }
 
   @protected
@@ -2074,6 +2231,16 @@ class KuriLinkLibApiImpl extends KuriLinkLibApiImplPlatform
   }
 
   @protected
+  void sse_encode_opt_String(String? self, SseSerializer serializer) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+
+    sse_encode_bool(self != null, serializer);
+    if (self != null) {
+      sse_encode_String(self, serializer);
+    }
+  }
+
+  @protected
   void
   sse_encode_opt_box_autoadd_Auto_Owned_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerBackEndUpdates(
     BackEndUpdates? self,
@@ -2350,6 +2517,7 @@ class LinkNodeImpl extends RustOpaque implements LinkNode {
       KuriLinkLib.instance.api.crateApiLinkNodePair(that: this, ticket: ticket);
 
   /// The relays this node started with, in the form a `PeerAddr` lists them.
+  /// None for a web page's node, which uses those of each back end.
   List<String> relays() =>
       KuriLinkLib.instance.api.crateApiLinkNodeRelays(that: this);
 

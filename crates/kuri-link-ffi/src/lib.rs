@@ -14,5 +14,6 @@
 
 mod api;
 mod frb_generated;
+mod web_page;
 
 pub use api::*;

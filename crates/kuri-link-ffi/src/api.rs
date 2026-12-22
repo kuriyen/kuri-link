@@ -100,7 +100,7 @@ impl LinkError {
         }
     }
 
-    fn other(e: impl fmt::Display) -> LinkError {
+    pub(crate) fn other(e: impl fmt::Display) -> LinkError {
         LinkError::new(e.to_string())
     }
 }
@@ -131,16 +131,27 @@ impl From<CallError> for LinkError {
 
 impl From<kuri_link::Error> for LinkError {
     fn from(e: kuri_link::Error) -> LinkError {
-        let not_served = matches!(
-            e,
+        match e {
+            // What the back end would have said to a request.
+            kuri_link::Error::Refused { fault, .. } => CallError::Fault(fault).into(),
             kuri_link::Error::Connect {
                 failure: ConnectFailure::NotServed,
                 ..
-            }
-        );
-        LinkError {
-            fault: not_served.then_some(FaultCode::NotServed),
-            ..LinkError::other(e)
+            } => LinkError {
+                fault: Some(FaultCode::NotServed),
+                ..LinkError::other(e)
+            },
+            other => LinkError::other(other),
+        }
+    }
+}
+
+impl From<kuri_link::PairError> for LinkError {
+    fn from(e: kuri_link::PairError) -> LinkError {
+        match e {
+            kuri_link::PairError::Connect(e) => e.into(),
+            kuri_link::PairError::Call(e) => e.into(),
+            other => LinkError::other(other),
         }
     }
 }
@@ -212,14 +223,41 @@ impl LinkNode {
     }
 
     /// Starts a node with `key`, 32 bytes from [`new_key`], which the caller
-    /// keeps. For a platform with no file of its own to keep it in, such as a
-    /// web page. A page reaches its back end through relays only, and finds
+    /// keeps. For a platform with no file of its own to keep it in. It finds
     /// nothing by mDNS, so there is no `local_discovery` here.
+    ///
+    /// In a web page use [`LinkNode::start_in_web_page`] instead: any code
+    /// that runs in the page can read these bytes wherever the page keeps
+    /// them, and be the device from then on, anywhere.
     pub async fn start_with_key(key: Vec<u8>, relays: Vec<String>) -> Result<LinkNode, LinkError> {
         let key: [u8; 32] = key
             .try_into()
             .map_err(|k: Vec<u8>| LinkError::new(format!("a key is 32 bytes, not {}", k.len())))?;
         LinkNode::bind(NodeKey::from_bytes(&key), relays, false).await
+    }
+
+    /// Starts a web page's node as the device that [`pair_web_page`] paired,
+    /// whose key the page's browser keeps as `name`. Fails if none is kept
+    /// there: see [`web_key_id`].
+    ///
+    /// The node connects as a key of its own, new each time, which it never
+    /// writes down, and shows the back end a statement signed by the browser
+    /// that it speaks for the device. The node renews it by itself while a
+    /// connection is in use, streams included. `statement_seconds` is how long
+    /// one holds, and so how long a connection can outlive the page: 2 to 600,
+    /// and 600 when not given.
+    ///
+    /// It takes no relays: it reaches each back end through those in the back
+    /// end's address. Behind a gateway, that takes the relay the gateway
+    /// serves itself (`--serve-relay`), and a gateway of this release or
+    /// later.
+    pub async fn start_in_web_page(
+        name: String,
+        statement_seconds: Option<u32>,
+    ) -> Result<LinkNode, LinkError> {
+        let inner = crate::web_page::start(&name, statement_seconds).await?;
+        let relays = Vec::new();
+        Ok(LinkNode { inner, relays })
     }
 
     async fn bind(
@@ -248,6 +286,7 @@ impl LinkNode {
     }
 
     /// The relays this node started with, in the form a `PeerAddr` lists them.
+    /// None for a web page's node, which uses those of each back end.
     #[frb(sync)]
     pub fn relays(&self) -> Vec<String> {
         self.relays.clone()
@@ -279,11 +318,7 @@ impl LinkNode {
     /// `Backend::Remote` from then on. A ticket admits one device.
     pub async fn pair(&self, ticket: String) -> Result<PeerAddr, LinkError> {
         let ticket = Ticket::from_str(&ticket).map_err(LinkError::other)?;
-        let addr = self.inner.pair(&ticket).await.map_err(|e| match e {
-            kuri_link::PairError::Connect(e) => LinkError::from(e),
-            kuri_link::PairError::Call(e) => LinkError::from(e),
-            other => LinkError::other(other),
-        })?;
+        let addr = self.inner.pair(&ticket).await?;
         Ok(PeerAddr::from_core(&addr))
     }
 
@@ -320,6 +355,38 @@ impl LinkNode {
 #[frb(sync)]
 pub fn new_key() -> Vec<u8> {
     NodeKey::generate().to_bytes().to_vec()
+}
+
+/// Pairs this web page with the back end that issued `ticket`, as a new
+/// device: the browser makes its key, keeps it as `name`, and gives its bytes
+/// to no one, this page included. Returns the back end's address: keep it, and
+/// start the page's node with [`LinkNode::start_in_web_page`], now and at each
+/// later visit.
+///
+/// `ticket` is one for a browser (`kuri-link-gateway pair browser`). A key
+/// already kept as `name` is replaced once the new one is paired, and stays
+/// paired where it was: unpair it there. Keys are kept for the page's origin,
+/// so pages of one origin share them by their names.
+///
+/// Only in a web page, one on `https://` or on `localhost`, in a browser that
+/// has Ed25519 in WebCrypto.
+pub async fn pair_web_page(name: String, ticket: String) -> Result<PeerAddr, LinkError> {
+    let ticket = Ticket::from_str(&ticket).map_err(LinkError::other)?;
+    let addr = crate::web_page::pair(&name, &ticket).await?;
+    Ok(PeerAddr::from_core(&addr))
+}
+
+/// The public key of the device whose key this page's browser keeps as `name`;
+/// `None` if it keeps none, as before pairing, and after the site's data was
+/// cleared.
+pub async fn web_key_id(name: String) -> Result<Option<String>, LinkError> {
+    crate::web_page::key_id(&name).await
+}
+
+/// Removes the key this page's browser keeps as `name`, if any. The back end
+/// still admits it: unpair it there.
+pub async fn forget_web_key(name: String) -> Result<(), LinkError> {
+    crate::web_page::forget(&name).await
 }
 
 /// The back end a pairing ticket names, read without redeeming the ticket.

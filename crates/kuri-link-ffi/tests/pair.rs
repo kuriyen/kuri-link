@@ -6,9 +6,9 @@ use std::str::FromStr;
 use std::time::Duration;
 
 use kuri_link::{
-    Methods, Node, NodeKey, Pairing, PeerSet, RelayUrl, Relays, StreamError, STREAM_FAILED,
+    Fault, Methods, Node, NodeKey, Pairing, PeerSet, RelayUrl, Relays, StreamError, STREAM_FAILED,
 };
-use kuri_link_ffi::{Backend, FaultCode, LinkNode};
+use kuri_link_ffi::{Backend, FaultCode, LinkError, LinkNode};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::mpsc;
 
@@ -192,4 +192,49 @@ async fn a_stream_that_either_side_gives_up_ends_with_an_error() {
     assert_eq!(e.stream_code, Some(STREAM_FAILED), "{e}");
     assert!(e.fault.is_none());
     assert_eq!(seen.recv().await, Some(Ok("whole".len())));
+}
+
+/// A page that is unpaired hears it from the relay already, before it has a
+/// connection. It reads the same to the front end as a refused request.
+#[test]
+fn a_device_that_its_relay_does_not_carry_is_denied() {
+    let refused = LinkError::from(kuri_link::Error::Refused {
+        peer: "abc".into(),
+        fault: Fault {
+            code: kuri_link::FaultCode::Denied,
+            message: "not paired".into(),
+        },
+    });
+    assert_eq!(refused.fault, Some(FaultCode::Denied));
+    assert_eq!(refused.message, "not paired");
+    let unreachable = LinkError::from(kuri_link::Error::Bind("no socket".into()));
+    assert_eq!(unreachable.fault, None);
+}
+
+/// Here there is no browser to keep a key, and a ticket is not spent on one.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_key_that_a_browser_keeps_is_for_web_pages_only() {
+    let pairing = Pairing::new(PeerSet::new());
+    let server = Node::builder()
+        .relays(Relays::None)
+        .bind_addr(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+        .pairing(pairing.clone())
+        .bind()
+        .await
+        .unwrap();
+    let ticket = pairing.issue_with_key(server.bound_addr(), Duration::from_secs(60));
+
+    let paired = kuri_link_ffi::pair_web_page("page".into(), ticket.to_string()).await;
+    assert!(paired.unwrap_err().message.contains("web page"));
+    let started = LinkNode::start_in_web_page("page".into(), None).await;
+    assert!(started.err().unwrap().message.contains("web page"));
+    assert!(kuri_link_ffi::web_key_id("page".into()).await.is_err());
+    assert!(kuri_link_ffi::forget_web_key("page".into()).await.is_err());
+
+    let device = LinkNode::start_with_key(kuri_link_ffi::new_key(), Vec::new())
+        .await
+        .unwrap();
+    device.pair(ticket.to_string()).await.expect("still good");
+    device.shutdown().await;
+    server.shutdown().await;
 }

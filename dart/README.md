@@ -41,6 +41,16 @@ final sum = cbor.decode(await client.call(
   no harm.
 - `node.shutdown()`: closes the node. One started again from the same key file
   is the same device, so an app can switch relays this way.
+- `pairWebPage(name, ticket)` and `LinkNode.startInWebPage(name)`: the same for a
+  web page, whose browser makes the key, keeps it as `name` and gives its bytes
+  to no one. Pair once, with a ticket for a browser, and keep the address it
+  returns; start the node by that name on every visit. It takes no relays: it
+  uses those in each back end's address. `webKeyId(name)` says which device a
+  name is, `null` if none, and `forgetWebKey(name)` removes it. Anywhere but in
+  a web page they throw. See
+  [integration.md](../docs/integration.md#in-a-web-page).
+- `LinkNode.startWithKey(key, relays)` and `newKey()`: for a platform with no
+  file to keep a key in, which keeps the 32 bytes itself.
 - `node.id()`: this device's public key, by which a back end knows it once
   paired.
 - `node.pair(ticket)`: redeems a back end's pairing ticket and returns the back

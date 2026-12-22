@@ -164,6 +164,9 @@ abstract class KuriLinkLibApiImplPlatform extends BaseApiImpl<KuriLinkLibWire> {
   Uint8List dco_decode_list_prim_u_8_strict(dynamic raw);
 
   @protected
+  String? dco_decode_opt_String(dynamic raw);
+
+  @protected
   BackEndUpdates?
   dco_decode_opt_box_autoadd_Auto_Owned_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerBackEndUpdates(
     dynamic raw,
@@ -330,6 +333,9 @@ abstract class KuriLinkLibApiImplPlatform extends BaseApiImpl<KuriLinkLibWire> {
 
   @protected
   Uint8List sse_decode_list_prim_u_8_strict(SseDeserializer deserializer);
+
+  @protected
+  String? sse_decode_opt_String(SseDeserializer deserializer);
 
   @protected
   BackEndUpdates?
@@ -525,6 +531,9 @@ abstract class KuriLinkLibApiImplPlatform extends BaseApiImpl<KuriLinkLibWire> {
     Uint8List self,
     SseSerializer serializer,
   );
+
+  @protected
+  void sse_encode_opt_String(String? self, SseSerializer serializer);
 
   @protected
   void
