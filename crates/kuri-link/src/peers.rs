@@ -648,23 +648,31 @@ impl PeerSet {
             .flatten()
     }
 
+    /// Whether `peer` is the device of a person the household says was
+    /// removed, so that nothing serves it though it is still paired.
+    pub(crate) fn removed(&self, peer: &PeerId) -> bool {
+        let Some(household) = &self.household else {
+            return false;
+        };
+        match self.read().holders.get(peer) {
+            Some(PairedAs::Device {
+                person: Some(person),
+                ..
+            }) => household.removed(person),
+            _ => false,
+        }
+    }
+
     /// Whether `peer` is admitted, to `method` of `app`, as the authorizer
     /// would: no device is while the household is held, nor a removed
     /// person's at all.
     pub fn allows(&self, peer: &PeerId, app: &str, method: &str) -> bool {
+        let removed = self.removed(peer);
         let inner = self.read();
-        let shut = self
-            .household
-            .as_ref()
-            .is_some_and(|household| match inner.holders.get(peer) {
-                Some(PairedAs::Service(_)) => false,
-                Some(PairedAs::Device {
-                    person: Some(person),
-                    ..
-                }) => household.held() || household.removed(person),
-                _ => household.held(),
-            });
-        !shut
+        let held = self.household.as_ref().is_some_and(Household::held)
+            && !matches!(inner.holders.get(peer), Some(PairedAs::Service(_)));
+        !held
+            && !removed
             && inner
                 .peers
                 .get(peer)

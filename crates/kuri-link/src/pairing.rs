@@ -585,7 +585,9 @@ impl Authorizer for Pairing {
             // already paired may call the door without one, and keeps its own.
             match ticket.filter(|(_, ticket)| ticket.temporary != Some(req.peer)) {
                 Some((token, ticket)) => Ok(scope_claims(&ticket, ticket_id(&token))),
-                None if self.peers.contains(&req.peer) => Ok(Value::Null),
+                None if self.peers.contains(&req.peer) && !self.peers.removed(&req.peer) => {
+                    Ok(Value::Null)
+                }
                 None => Err(not_paired(&req.peer)),
             }
         };
@@ -1265,6 +1267,33 @@ mod tests {
     /// A device paired for one method of an app still reaches that app's
     /// reserved methods, through which it follows the back end's address,
     /// and no other method or app.
+    #[test]
+    fn a_removed_persons_device_is_refused_at_the_pairing_door_too() {
+        use crate::household::{Given, Household};
+        let peers = PeerSet::new().with_household(Household::new());
+        let (bo, ana) = (NodeKey::generate().public(), NodeKey::generate().public());
+        for (key, name) in [(bo, "bo"), (ana, "ana")] {
+            let person = Some(Person::new(name).unwrap());
+            peers
+                .insert_as(key, Scope::all(), PairedAs::device(Role::App, person))
+                .unwrap();
+        }
+        let pairing = Pairing::new(peers);
+        for method in [crate::node::ADDR_METHOD, PAIR_METHOD] {
+            assert!(door(&pairing, bo, method, &[]).is_some(), "{method}");
+        }
+        pairing
+            .peers()
+            .household()
+            .unwrap()
+            .set(Given::from_words(1, ["ana=owner", "bo=removed"]).unwrap())
+            .unwrap();
+        for method in [crate::node::ADDR_METHOD, PAIR_METHOD] {
+            assert!(door(&pairing, bo, method, &[]).is_none(), "{method}");
+            assert!(door(&pairing, ana, method, &[]).is_some(), "{method}");
+        }
+    }
+
     #[test]
     fn a_scoped_device_follows_the_address_of_an_app_it_may_use() {
         let peers = PeerSet::new();

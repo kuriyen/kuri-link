@@ -539,11 +539,12 @@ is carried only from a native client, which sends no `Origin`, except a
 `page` or `preview` device, which may live in any page. An `app` device is
 never bound to one, and a service's client is carried only natively. The
 gateway refuses a setup page's ticket that names no origin. In a peers file
-the origin is the word `@origin:ORIGIN`. The binding is the relay's rule: a
-direct connection has no `Origin` header, so nothing checks one there. A
-browser reaches a node only through a relay, so a page cannot get around it;
-a native client that holds the device's key, on the home's network or through
-a direct path, can. Keep the key as you would keep any other.
+the origin is the word `@origin:ORIGIN`. The binding is the relay's rule and
+holds web pages: a page reaches a node only through a relay, and its browser
+writes the `Origin` header, which no script can change. It does not hold a
+native client that has the device's key, or its ticket before it is redeemed:
+that can write any `Origin` it likes to the relay, and a direct connection has
+none to check. So keep both as you would keep any other secret.
 
 **A service's own client is paired as the service.** A back end that calls
 other back ends through the gateway pairs a client key with a ticket from
