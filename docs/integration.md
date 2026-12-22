@@ -539,7 +539,11 @@ is carried only from a native client, which sends no `Origin`, except a
 `page` or `preview` device, which may live in any page. An `app` device is
 never bound to one, and a service's client is carried only natively. The
 gateway refuses a setup page's ticket that names no origin. In a peers file
-the origin is the word `@origin:ORIGIN`.
+the origin is the word `@origin:ORIGIN`. The binding is the relay's rule: a
+direct connection has no `Origin` header, so nothing checks one there. A
+browser reaches a node only through a relay, so a page cannot get around it;
+a native client that holds the device's key, on the home's network or through
+a direct path, can. Keep the key as you would keep any other.
 
 **A service's own client is paired as the service.** A back end that calls
 other back ends through the gateway pairs a client key with a ticket from
@@ -568,7 +572,8 @@ for a person, until setup gives it again, while services' clients, which name
 no person, are served at once, so setup itself is never shut out. A name once
 removed is never given again: `Household::refuses` says so, and a `PeerSet`
 with the household attached refuses to pair a device for it, even on a ticket
-issued before the removal.
+issued before the removal. It refuses that person's devices already paired as
+well, from the moment the copy says so; setup still unpairs them.
 
 **A ticket has a name.** `Ticket::id` is 32 hex digits hashed from the
 token, so it pairs nothing; a home's setup keeps it in place of the ticket.
@@ -645,7 +650,8 @@ one on ADDR as plain HTTP, which carries the gateway and the devices and back
 ends paired with it, each only from where it lives, since it sees each
 connection's `Origin` header (see binding a device to a web page's origin,
 above). Put a TLS proxy in front of it, which a web page on `https://` needs
-to reach it, and give the proxy's `https://` address with `--relay`. A relay
+to reach it, and give the proxy's `https://` address with `--relay`. The
+gateway says so at its start when ADDR is not a loopback address. A relay
 of your own that knows the `Origin` header asks `Pairing::relays` the same
 question.
 

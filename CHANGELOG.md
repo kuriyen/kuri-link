@@ -50,7 +50,9 @@ published, so an app with a Flutter front end depends on a tag.
   the gateway starts again: no device is served, and none is paired for a
   person, until setup has given it again, while services' clients are served
   at once. A removed name is never given again, nor dropped from a later
-  copy, and a ticket issued for it before the removal pairs no one.
+  copy, and a ticket issued for it before the removal pairs no one. A
+  removed person's devices are refused at once, before setup has unpaired
+  them (`Household::removed`).
 - **A device in a web page can be bound to the page's origin.**
   `PairedAs::Device` gains `origin`, a `WebOrigin` (`PairedAs::device` makes
   one bound to none). `PeerSet::relays` and `Pairing::relays` say whether a

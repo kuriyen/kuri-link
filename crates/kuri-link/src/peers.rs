@@ -607,7 +607,9 @@ impl PeerSet {
     /// The same set, whose devices' requests carry `household`'s claims as
     /// well: `household`, `minor` and `owner`, the narrowest for what it
     /// does not hold. While the household is held, as after a start until
-    /// setup gives it again, no device is admitted at all; a service is.
+    /// setup gives it again, no device is admitted at all; a service is. A
+    /// device of a person the household says was removed is refused, though
+    /// it is still paired.
     ///
     /// Clones made before share the peers and not the household, so attach
     /// it before handing the set to a [`Pairing`](crate::Pairing).
@@ -647,12 +649,22 @@ impl PeerSet {
     }
 
     /// Whether `peer` is admitted, to `method` of `app`, as the authorizer
-    /// would: no device is while the household is held.
+    /// would: no device is while the household is held, nor a removed
+    /// person's at all.
     pub fn allows(&self, peer: &PeerId, app: &str, method: &str) -> bool {
         let inner = self.read();
-        let held = self.household.as_ref().is_some_and(Household::held)
-            && !matches!(inner.holders.get(peer), Some(PairedAs::Service(_)));
-        !held
+        let shut = self
+            .household
+            .as_ref()
+            .is_some_and(|household| match inner.holders.get(peer) {
+                Some(PairedAs::Service(_)) => false,
+                Some(PairedAs::Device {
+                    person: Some(person),
+                    ..
+                }) => household.held() || household.removed(person),
+                _ => household.held(),
+            });
+        !shut
             && inner
                 .peers
                 .get(peer)
@@ -952,6 +964,11 @@ impl Authorizer for PeerSet {
                             .into(),
                     ));
                 };
+                // Asked after the claims were read: a removal between the two
+                // refuses, and none is ever taken back.
+                if let Some(person) = person.as_ref().filter(|p| household.removed(p)) {
+                    return Err(Denied(format!("{person} was removed from the household")));
+                }
                 if let Value::Map(entries) = &mut claims {
                     entries.extend(said);
                 }
@@ -1573,6 +1590,12 @@ mod tests {
             .set(Given::from_words(5, ["ana=owner", "bo=removed"]).unwrap())
             .unwrap();
         assert!(block_on(set.authorize(req(anyone))).is_ok());
+        // Bo's own device, still paired, is refused at once: it does not
+        // wait for setup to unpair it.
+        let Denied(why) = block_on(set.authorize(req(phone))).unwrap_err();
+        assert!(why.contains("bo was removed"), "{why}");
+        assert!(set.contains(&phone));
+        assert!(!set.allows(&phone, "dot", "household.state"));
         // A ticket issued for bo before bo was removed pairs no one.
         let late = NodeKey::generate().public();
         let e = set
@@ -1584,8 +1607,8 @@ mod tests {
         // which keeps whose a device was.
         let e = set.insert_for(phone, Scope::all(), None).unwrap_err();
         assert_eq!(e.kind(), io::ErrorKind::PermissionDenied);
-        assert!(set.allows(&phone, "dot", "household.state"));
         set.insert_as(new, Scope::all(), ana_app).unwrap();
+        assert!(set.allows(&new, "dot", "household.state"));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

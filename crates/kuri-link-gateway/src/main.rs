@@ -593,6 +593,12 @@ async fn serve(dir: &Path, options: Options) -> Result<(), String> {
              paired with it, each from where it lives; a web page reaches it only through \
              TLS in front of it, so give that https:// address with --relay"
         );
+        if !addr.ip().is_loopback() {
+            eprintln!(
+                "that relay is plain HTTP and {addr} is not a loopback address: put a TLS \
+                 proxy in front of it, and keep others from reaching it past the proxy"
+            );
+        }
     }
     if home.household().held() {
         eprintln!("no device is served until setup brings the household up to date");

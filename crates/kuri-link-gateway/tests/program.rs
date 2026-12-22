@@ -766,10 +766,14 @@ async fn the_household_reaches_the_back_end_and_setup_alone_says_it() {
     // Setup gives the household: ana an owner, bo removed.
     let set = ["household", "set", "3", "ana=owner", "bo=removed"];
     assert_eq!(command(&dir.0, &set).unwrap(), "household 3\n");
-    assert_eq!(
-        home_of(&bo, &at).await.unwrap(),
-        (yes(false), yes(true), yes(false))
-    );
+    // Bo's device is still paired, and refused at the gateway's door.
+    match home_of(&bo, &at).await {
+        Err(CallError::Fault(f)) => {
+            assert_eq!(f.code, FaultCode::Denied);
+            assert!(f.message.contains("bo was removed"), "{}", f.message);
+        }
+        other => panic!("a removed person's device was served: {other:?}"),
+    }
     assert!(command(
         &dir.0,
         &["pair", "phone", "--app", "echo", "--person", "bo"]

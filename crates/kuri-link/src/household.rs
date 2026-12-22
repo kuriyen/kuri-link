@@ -23,7 +23,8 @@
 //!
 //! **A name once used is never given again.** Setup's copy lists the names
 //! of persons removed, and [`Household::refuses`] says so for each, so a
-//! new device can never inherit what an old person left.
+//! new device can never inherit what an old person left. Nor is a removed
+//! person's own device served, though setup has yet to unpair it.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -251,6 +252,13 @@ impl Household {
     /// The persons in the household.
     pub fn members(&self) -> BTreeMap<Person, Member> {
         self.read().members.clone()
+    }
+
+    /// Whether `person` was in the household and has been removed. A
+    /// [`PeerSet`](crate::PeerSet) refuses their devices at once, before
+    /// setup has unpaired them.
+    pub fn removed(&self, person: &Person) -> bool {
+        self.read().removed.contains(person)
     }
 
     /// Why a device may not be paired for `person` now, if it may not: a
