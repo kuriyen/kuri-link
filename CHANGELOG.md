@@ -21,6 +21,15 @@ published, so an app with a Flutter front end depends on a tag.
   `KURI-LINK:` followed by base32. Peer files and tickets written by 0.1.0 still
   read in later releases.
 
+## Unreleased
+
+- **A held device can be given another scope.** After a start, a gateway
+  whose household comes from setup holds every device until it is given the
+  household again. `PeerSet::rescope`, on the gateway `scope KEY`, was
+  refused until then, so setup could narrow a device only once it was being
+  served. It now can before. Pairing is refused while held, as before, and
+  so is a removed person's device.
+
 ## 0.7.0 — 2026-12-22
 
 **Before upgrading a gateway:**

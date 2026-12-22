@@ -786,11 +786,12 @@ impl PeerSet {
     ///
     /// A peer not admitted is refused with [`io::ErrorKind::NotFound`] and
     /// is not admitted, even one unpaired a moment before. A device of a
-    /// person the household refuses is refused as pairing it would be. If
-    /// the file cannot be written, the scope is kept as
-    /// [`PeerSet::insert_scoped`] keeps it.
+    /// person removed from the household is refused as pairing it would be;
+    /// one held until setup gives the household again is not, so that setup
+    /// can narrow it before it is served. If the file cannot be written, the
+    /// scope is kept as [`PeerSet::insert_scoped`] keeps it.
     pub fn rescope(&self, peer: PeerId, scope: Scope) -> io::Result<bool> {
-        self.insert_with(peer, scope, |old| {
+        self.insert_with(peer, scope, Household::refuses_rescope, |old| {
             old.cloned().ok_or_else(|| {
                 io::Error::new(
                     io::ErrorKind::NotFound,
@@ -816,7 +817,7 @@ impl PeerSet {
         scope: Scope,
         person: Option<Person>,
     ) -> io::Result<bool> {
-        self.insert_with(peer, scope, |old| match (old, person) {
+        self.insert_with(peer, scope, Household::refuses, |old| match (old, person) {
             (None, person) => Ok(PairedAs::device(Role::Preview, person)),
             (
                 Some(PairedAs::Device {
@@ -848,7 +849,7 @@ impl PeerSet {
     /// [`io::ErrorKind::InvalidInput`] and changes nothing; unpair the key
     /// and pair it anew. Otherwise as [`PeerSet::insert_for`].
     pub fn insert_as(&self, peer: PeerId, scope: Scope, paired: PairedAs) -> io::Result<bool> {
-        self.insert_with(peer, scope, |old| match (old, paired) {
+        self.insert_with(peer, scope, Household::refuses, |old| match (old, paired) {
             (None, paired) => Ok(paired),
             (Some(old), next) if !old.same_kind(&next) => Err(invalid_input(format!(
                 "{} is paired as {}, and that never changes: unpair it to pair it as {}",
@@ -873,11 +874,13 @@ impl PeerSet {
     }
 
     /// Admits `peer` within `scope`, paired as what `next` makes of what it
-    /// was paired as, if anything.
+    /// was paired as, if anything, unless `refuses` says why its person may
+    /// not have it.
     fn insert_with(
         &self,
         peer: PeerId,
         scope: Scope,
+        refuses: impl FnOnce(&Household, &Person) -> Option<String>,
         next: impl FnOnce(Option<&PairedAs>) -> io::Result<PairedAs>,
     ) -> io::Result<bool> {
         let mut inner = self.write();
@@ -890,7 +893,7 @@ impl PeerSet {
             .check()
             .map_err(|e| invalid_input(e.to_string()))?;
         if let (Some(household), Some(person)) = (&self.household, new_holder.person()) {
-            if let Some(why) = household.refuses(person) {
+            if let Some(why) = refuses(household, person) {
                 return Err(io::Error::new(io::ErrorKind::PermissionDenied, why));
             }
         }
@@ -2002,6 +2005,48 @@ mod tests {
         assert_eq!(set.scope(&bo), Some(narrow.clone()));
         set.rescope(ana, narrow.clone()).unwrap();
         assert_eq!(PeerSet::open(&path).unwrap().scope(&ana), Some(narrow));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// After a start, setup narrows a device before it gives the household
+    /// that has the device served again.
+    #[test]
+    fn a_held_device_can_be_narrowed_and_none_paired() {
+        use crate::household::{Given, Household};
+        let dir =
+            std::env::temp_dir().join(format!("kuri-link-held-rescope-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let given = || Given::from_words(1, ["ana=adult", "bo=removed"]).unwrap();
+        let ana = NodeKey::generate().public();
+        let bo = NodeKey::generate().public();
+        let device = |name: &str| PairedAs::device(Role::App, Some(Person::new(name).unwrap()));
+        let open = || {
+            let household = Household::open(dir.join("household")).unwrap();
+            PeerSet::open(dir.join("peers"))
+                .unwrap()
+                .with_household(household)
+        };
+        let set = open();
+        set.insert_as(ana, Scope::all(), device("ana")).unwrap();
+        set.insert_as(bo, Scope::all(), device("bo")).unwrap();
+        set.household().unwrap().set(given()).unwrap();
+
+        let set = open();
+        assert!(set.household().unwrap().held());
+        let narrow = Scope::only(["pub/get"]).unwrap();
+        assert!(set.rescope(ana, narrow.clone()).unwrap());
+        assert!(!set.allows(&ana, "pub", "get"), "still held");
+        for (key, name) in [(NodeKey::generate().public(), "ana"), (ana, "ana")] {
+            let e = set
+                .insert_as(key, Scope::all(), device(name))
+                .expect_err("pairs none");
+            assert_eq!(e.kind(), io::ErrorKind::PermissionDenied);
+        }
+        let e = set.rescope(bo, narrow.clone()).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::PermissionDenied);
+        set.household().unwrap().set(given()).unwrap();
+        assert!(set.allows(&ana, "pub", "get") && !set.allows(&ana, "pub", "put"));
+        assert_eq!(set.scope(&ana), Some(narrow));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

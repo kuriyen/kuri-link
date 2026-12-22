@@ -1271,9 +1271,6 @@ mod tests {
         assert_eq!(ask(other).role(), Some(Role::Preview));
     }
 
-    /// A device paired for one method of an app still reaches that app's
-    /// reserved methods, through which it follows the back end's address,
-    /// and no other method or app.
     #[test]
     fn a_removed_persons_device_is_refused_at_the_pairing_door_too() {
         use crate::household::{Given, Household};
@@ -1304,6 +1301,9 @@ mod tests {
         assert!(pairing.peers().relays(&ana, None));
     }
 
+    /// A device paired for one method of an app still reaches that app's
+    /// reserved methods, through which it follows the back end's address,
+    /// and no other method or app.
     #[test]
     fn a_scoped_device_follows_the_address_of_an_app_it_may_use() {
         let peers = PeerSet::new();

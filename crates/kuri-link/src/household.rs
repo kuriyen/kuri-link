@@ -40,6 +40,11 @@ use crate::peers::{write_atomically, Person};
 /// What setup says of a name removed from the household.
 const REMOVED: &str = "removed";
 
+/// Why nothing more is given to `person`'s devices once they are removed.
+fn gone(person: &Person) -> String {
+    format!("{person} was removed from the household, and a name is never given again")
+}
+
 /// A person in the household.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 ///
@@ -267,9 +272,7 @@ impl Household {
     pub fn refuses(&self, person: &Person) -> Option<String> {
         let state = self.read();
         if state.removed.contains(person) {
-            Some(format!(
-                "{person} was removed from the household, and a name is never given again"
-            ))
+            Some(gone(person))
         } else if state.held {
             Some(format!(
                 "no device is paired for {person} until setup has brought the household up to date"
@@ -277,6 +280,14 @@ impl Household {
         } else {
             None
         }
+    }
+
+    /// Why a device already paired for `person` may not be given another
+    /// scope now, if it may not: they were removed. While devices are held
+    /// it may be. That pairs none and serves none, and it lets setup narrow
+    /// a device before the household it gives has the device served again.
+    pub(crate) fn refuses_rescope(&self, person: &Person) -> Option<String> {
+        self.removed(person).then(|| gone(person))
     }
 
     /// Brings the copy to `given`, from setup, and serves devices again if
