@@ -135,6 +135,17 @@
 //! service stays that service's. In the phones file it is the word
 //! `@service:NAME`, and such a client is listed among the phones.
 //!
+//! `pair agent NAME --person WHO` asks for a ticket that pairs a program
+//! which acts for WHO without being a device of theirs, such as one a
+//! language model drives. Its requests claim `{"agent": NAME, "for": WHO,
+//! "role": "agent"}` and never a person, so a back end that knows nothing of
+//! agents takes it for no one; and none of what the household says of WHO.
+//! It is served only while WHO's devices would be. WHO must be in the
+//! household already. It takes `--app`, `--all-apps` or `--nothing` as a
+//! phone does, and no `--role`. A key paired as an agent stays that agent,
+//! for that person. In the phones file it is the words `@WHO @agent:NAME`,
+//! and it is listed among the phones.
+//!
 //! **The household.** Every request a device makes also claims who it is
 //! in the home: `household`, whether its person lives there; `minor`; and
 //! `owner`. What the gateway's copy of the household does not hold is the
@@ -344,13 +355,17 @@ async fn run() -> Result<(), String> {
     if (!scope.is_empty() || whole.is_some()) && !matches!(words.first(), Some(&("pair" | "scope")))
     {
         return Err(
-            "--app, --all-apps and --nothing go with pair phone, pair browser, pair service \
-             or scope"
+            "--app, --all-apps and --nothing go with pair phone, pair browser, pair service, \
+             pair agent or scope"
                 .into(),
         );
     }
-    if person.is_some() && !matches!(words.as_slice(), ["pair", "phone" | "browser"]) {
-        return Err("--person goes with pair phone or pair browser".into());
+    let agent = matches!(words.as_slice(), ["pair", "agent", _]);
+    if person.is_some() && !agent && !matches!(words.as_slice(), ["pair", "phone" | "browser"]) {
+        return Err("--person goes with pair phone, pair browser or pair agent".into());
+    }
+    if agent && person.is_none() {
+        return Err(NO_ONE.into());
     }
     if member.is_some()
         && (person.is_none() || !matches!(words.as_slice(), ["pair", "phone" | "browser"]))
@@ -359,7 +374,9 @@ async fn run() -> Result<(), String> {
     }
     if role.is_some() && !matches!(words.as_slice(), ["pair", "phone" | "browser"]) {
         return Err(
-            "--role goes with pair phone or pair browser; a service's role is its own".into(),
+            "--role goes with pair phone or pair browser; a service's or an agent's role is \
+             its own"
+                .into(),
         );
     }
     if let ["ticket" | "withdraw", name] = words.as_slice() {
@@ -375,9 +392,14 @@ async fn run() -> Result<(), String> {
             format!("{name:?} is not a service's name: 1 to 64 bytes of a-z, 0-9 and -")
         })?;
     }
+    if let ["pair", "agent", name] = words.as_slice() {
+        Person::new(*name).map_err(|_| {
+            format!("{name:?} is not an agent's name: 1 to 64 bytes of a-z, 0-9 and -")
+        })?;
+    }
     match words.as_slice() {
         [] => serve(&dir, options).await,
-        ["pair", "phone" | "browser" | "back-end"] | ["pair", "service", _] => {
+        ["pair", "phone" | "browser" | "back-end"] | ["pair", "service" | "agent", _] => {
             if words[1] == "back-end" && (!scope.is_empty() || whole.is_some()) {
                 return Err("--app is for a phone or a browser; a back end serves apps".into());
             }
@@ -775,6 +797,26 @@ impl Home {
                 let ticket = self.phones.issue_as(self.addr(), TICKET_TTL, scope, paired);
                 Ok(format!("{ticket}\n"))
             }
+            ["pair", "agent", name, rest @ ..] => {
+                let name = Person::new(*name).map_err(|_| {
+                    format!("{name:?} is not an agent's name: 1 to 64 bytes of a-z, 0-9 and -")
+                })?;
+                let (scope, paired) = agent_of(name, rest)?;
+                let person = paired.person().expect("an agent acts for someone");
+                if let Some(why) = self.household().refuses(person) {
+                    return Err(why);
+                }
+                // Never added by hand here: a name mistyped would become a
+                // person.
+                if self.household().member(person).is_none() {
+                    return Err(format!(
+                        "{person} is not in the household, so nothing acts for them"
+                    ));
+                }
+                tracing::info!(%scope, ?paired, "issued a ticket for an agent");
+                let ticket = self.phones.issue_as(self.addr(), TICKET_TTL, scope, paired);
+                Ok(format!("{ticket}\n"))
+            }
             ["pair", "back-end"] => {
                 tracing::info!("issued a ticket for a back end");
                 let ticket = self.gateway.pairing().issue(self.addr(), TICKET_TTL);
@@ -954,6 +996,8 @@ impl Home {
                     format!("{whose}'s {role}{at}")
                 }
                 Some(PairedAs::Service(name)) => format!("the service {name}"),
+                Some(PairedAs::Agent { name, acts_for }) => format!("{acts_for}'s agent {name}"),
+                Some(other) => format!("{other:?}"),
                 None => continue,
             };
             out.push_str(&format!("  {peer} {what}, may use {scope}\n"));
@@ -1060,6 +1104,29 @@ fn grant_of(
     };
     paired.check().map_err(|e| e.to_string())?;
     Ok((scope, paired, member))
+}
+
+/// Said of an agent paired for no one.
+const NO_ONE: &str = "an agent acts for a person: name them with --person";
+
+/// What a `pair agent` line gives the agent: its scope, as a phone's is
+/// named, and the `--person` it acts for.
+fn agent_of(name: Person, words: &[&str]) -> Result<(Scope, PairedAs), String> {
+    match grant_of(words, None)? {
+        (
+            scope,
+            PairedAs::Device {
+                role: Role::Preview,
+                person,
+                origin: None,
+            },
+            None,
+        ) if !words.contains(&"--role") => {
+            let acts_for = person.ok_or(NO_ONE)?;
+            Ok((scope, PairedAs::Agent { name, acts_for }))
+        }
+        _ => Err("an agent takes --person and what it may use, and no more".into()),
+    }
 }
 
 /// Whom the home's relay may carry: the gateway, the phones and back ends
@@ -1236,7 +1303,7 @@ fn qr(text: &str) -> String {
 
 #[cfg(test)]
 mod grant_tests {
-    use super::{grant_of, scope_of};
+    use super::{agent_of, grant_of, scope_of};
     use kuri_link::{PairedAs, Person, Role, WebOrigin};
 
     #[test]
@@ -1325,6 +1392,28 @@ mod grant_tests {
         assert!(grant_of(&["--nothing", "--app", "pub"], None).is_err());
         assert!(grant_of(&["--nothing", "--all-apps"], None).is_err());
         assert!(grant_of(&["--app", "pub", "--role", "owner"], None).is_err());
+    }
+
+    #[test]
+    fn an_agent_line_names_whom_it_acts_for_and_no_role() {
+        let tinker = || Person::new("tinker").unwrap();
+        let line = ["--app", "pub-build:app:page", "--person", "ana"];
+        let (scope, paired) = agent_of(tinker(), &line).unwrap();
+        assert_eq!(scope.to_string(), "only pub-build:app:page");
+        let acts_for = Person::new("ana").unwrap();
+        let name = tinker();
+        assert_eq!(paired, PairedAs::Agent { name, acts_for });
+        assert!(agent_of(tinker(), &line[..2]).is_err(), "for no one");
+        assert!(agent_of(tinker(), &line[2..]).is_err(), "for nothing named");
+        for more in [
+            &["--role", "preview"][..],
+            &["--role", "app"],
+            &["--owner"],
+            &["--origin", "https://setup.example"],
+        ] {
+            let words = [&line[..], more].concat();
+            assert!(agent_of(tinker(), &words).is_err(), "{more:?}");
+        }
     }
 
     #[test]

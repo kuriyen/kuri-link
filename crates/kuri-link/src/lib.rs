@@ -68,7 +68,8 @@ pub use ciborium::Value;
 pub use gateway::{Gateway, GatewayApp, GATEWAY_APP, REGISTER_METHOD};
 
 pub use hooks::{
-    load_or_create_key, Allowlist, AuthRequest, Authorizer, Caller, Denied, DenyAll, Origin, Waker,
+    load_or_create_key, Agent, Allowlist, AuthRequest, Authorizer, Caller, Denied, DenyAll, Origin,
+    Waker,
 };
 pub use household::{Given, Household, HouseholdError, Member, Source};
 pub use local::register_local;

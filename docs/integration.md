@@ -559,6 +559,20 @@ that also name a person. So a back end served only to one service can tell
 that service from every device. In a peers file a device's role is the word
 `@role:ROLE`, and a service is `@service:NAME` alone.
 
+**A program that acts for a person is paired as an agent.** A program a
+language model drives is not its person's device: what it was told to do may
+come from text it read somewhere. Pair it with a ticket from
+`PairedAs::Agent { name, acts_for }`, or the gateway's `pair agent NAME
+--person WHO --app ...`, and name only the methods it is for. Its requests
+claim `{"agent": NAME, "for": WHO, "role": "agent"}`, and a back end reads it
+with `caller.agent()`. It claims no `person`, and nothing of what the
+household says of WHO, such as that they are an owner, so a back end that
+knows nothing of agents takes it for no one. Whom it acts for is said by its
+pairing and never by a request's arguments. It is refused whenever WHO's
+devices are: while the household is held, and once WHO was removed. In a
+peers file it is the words `@WHO @agent:NAME`, which a gateway from before
+agents refuses to read.
+
 **A gateway can say who each person is in the home.** Attach a `Household`
 to the `PeerSet` with `with_household` before cloning it into a `Pairing`,
 and every request a person's device makes also claims `household` (whether

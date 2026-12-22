@@ -28,10 +28,11 @@ use crate::BoxFuture;
 ///
 /// Each peer is admitted within a [`Scope`]: every application, or only some
 /// applications or methods, and is paired as a device with a [`Role`],
-/// which may belong to a [`Person`], or as a service ([`PairedAs`]). In the
-/// file a peer's line is its key, followed by its scope's rules when it has
-/// any, then by `@` and its person's name when it has one and `@role:ROLE`;
-/// or, for a service, `@service:NAME`.
+/// which may belong to a [`Person`], or as a service, or as an agent that
+/// acts for a person ([`PairedAs`]). In the file a peer's line is its key,
+/// followed by its scope's rules when it has any, then by `@` and its
+/// person's name when it has one and `@role:ROLE`; or, for a service,
+/// `@service:NAME`; or, for an agent, `@PERSON @agent:NAME`.
 ///
 /// As an [`Authorizer`] it admits exactly its members, each to its scope,
 /// re-checked on every request: a peer removed while connected is refused
@@ -402,6 +403,7 @@ impl FromStr for WebOrigin {
 
 /// What a paired key is paired as.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum PairedAs {
     /// A device with a role, and the person it is for if it is anyone's.
     /// Its requests claim `{"person": NAME, "role": ROLE}`, without
@@ -419,6 +421,19 @@ pub enum PairedAs {
     /// [`Person`]'s rule. Its requests claim
     /// `{"service": NAME, "role": "service"}` and name no person.
     Service(Person),
+    /// A program that acts for a person without being a device of theirs,
+    /// such as one a language model drives. Its requests claim
+    /// `{"agent": NAME, "for": PERSON, "role": "agent"}`: no `person`, and
+    /// none of what a [`Household`] says of that person, so a back end that
+    /// knows nothing of agents takes it for no one. It is refused whenever
+    /// the person's own devices are: while the household is held, and once
+    /// the person was removed.
+    Agent {
+        /// The agent's name, which follows [`Person`]'s rule.
+        name: Person,
+        /// Whom it acts for.
+        acts_for: Person,
+    },
 }
 
 impl PairedAs {
@@ -440,11 +455,13 @@ impl PairedAs {
         }
     }
 
-    /// The person, for a device that is someone's.
+    /// The person, for a device that is someone's or an agent that acts for
+    /// them: whose removal ends it.
     pub fn person(&self) -> Option<&Person> {
         match self {
             PairedAs::Device { person, .. } => person.as_ref(),
             PairedAs::Service(_) => None,
+            PairedAs::Agent { acts_for, .. } => Some(acts_for),
         }
     }
 
@@ -464,11 +481,17 @@ impl PairedAs {
                 (text("service"), text(name.as_str())),
                 (text("role"), text("service")),
             ]),
+            PairedAs::Agent { name, acts_for } => Value::Map(vec![
+                (text("agent"), text(name.as_str())),
+                (text("for"), text(acts_for.as_str())),
+                (text("role"), text("agent")),
+            ]),
         }
     }
 
     /// Whether a key paired as `self` may be paired again as `next`: as the
-    /// same service, or as a device with the same role and origin.
+    /// same service, as the same agent for the same person, or as a device
+    /// with the same role and origin.
     fn same_kind(&self, next: &PairedAs) -> bool {
         match (self, next) {
             (
@@ -484,6 +507,7 @@ impl PairedAs {
                 },
             ) => a == b && a_origin == b_origin,
             (PairedAs::Service(a), PairedAs::Service(b)) => a == b,
+            (a @ PairedAs::Agent { .. }, b @ PairedAs::Agent { .. }) => a == b,
             _ => false,
         }
     }
@@ -509,9 +533,9 @@ impl PairedAs {
     ///
     /// A device bound to an origin is carried only from that origin. One
     /// bound to none is carried only with no `Origin`, except a `page` or
-    /// `preview` device, which may live in any web page. An `app` device and
-    /// a service's client are carried only with no `Origin`, even one made
-    /// bound by hand past [`PairedAs::check`]. An `Origin` that does not read,
+    /// `preview` device, which may live in any web page. An `app` device, a
+    /// service's client and an agent are carried only with no `Origin`, even
+    /// a device made bound by hand past [`PairedAs::check`]. An `Origin` that does not read,
     /// such as a sandboxed page's `null`, is a browser's and matches no
     /// origin.
     pub fn reached_from(&self, origin: Option<&str>) -> bool {
@@ -519,6 +543,7 @@ impl PairedAs {
         match self {
             // An app is native, whatever it was built with.
             PairedAs::Service(_)
+            | PairedAs::Agent { .. }
             | PairedAs::Device {
                 role: Role::App, ..
             } => said.is_none(),
@@ -650,7 +675,8 @@ impl PeerSet {
         self.read().peers.get(peer).cloned()
     }
 
-    /// Whose `peer` is, if it is admitted and belongs to someone.
+    /// Whose `peer` is, if it is admitted and belongs to someone, or whom it
+    /// acts for, if it is an agent.
     pub fn person(&self, peer: &PeerId) -> Option<Person> {
         self.paired_as(peer)
             .and_then(|paired| paired.person().cloned())
@@ -666,22 +692,17 @@ impl PeerSet {
             .flatten()
     }
 
-    /// Whether `peer` is paired, and not the device of a person the
-    /// household says was removed, which nothing serves though it is still
+    /// Whether `peer` is paired, and not the device or the agent of a person
+    /// the household says was removed, which nothing serves though it is still
     /// paired. Read at once, so an unpairing meanwhile admits no one.
     pub(crate) fn stands(&self, peer: &PeerId) -> bool {
         self.stands_in(&self.read(), peer)
     }
 
     fn stands_in(&self, inner: &Inner, peer: &PeerId) -> bool {
-        let removed = match (&self.household, inner.holders.get(peer)) {
-            (
-                Some(household),
-                Some(PairedAs::Device {
-                    person: Some(person),
-                    ..
-                }),
-            ) => household.removed(person),
+        let person = inner.holders.get(peer).and_then(PairedAs::person);
+        let removed = match (&self.household, person) {
+            (Some(household), Some(person)) => household.removed(person),
             _ => false,
         };
         inner.peers.contains_key(peer) && !removed
@@ -809,8 +830,9 @@ impl PeerSet {
     ///
     /// If the file cannot be written, the scope is kept as
     /// [`PeerSet::insert_scoped`] keeps it, and the person goes back to whom
-    /// it was. A service's key cannot be made a person's: that is refused
-    /// with [`io::ErrorKind::InvalidInput`] and changes nothing.
+    /// it was. A service's key, or an agent's, cannot be made a person's:
+    /// that is refused with [`io::ErrorKind::InvalidInput`] and changes
+    /// nothing.
     pub fn insert_for(
         &self,
         peer: PeerId,
@@ -831,21 +853,23 @@ impl PeerSet {
                 person: person.or_else(|| had.clone()),
                 origin: origin.clone(),
             }),
-            (Some(service @ PairedAs::Service(_)), None) => Ok(service.clone()),
-            (Some(PairedAs::Service(name)), Some(_)) => Err(invalid_input(format!(
-                "{} is the service {name}'s and cannot be a person's",
-                peer.fmt_short()
+            (Some(kept), None) => Ok(kept.clone()),
+            (Some(kept), Some(_)) => Err(invalid_input(format!(
+                "{} is paired as {} and cannot be a person's",
+                peer.fmt_short(),
+                describe(kept)
             ))),
         })
     }
 
     /// As [`PeerSet::insert_scoped`], paired as `paired`: a device with a
-    /// role and perhaps a person, or a service. A device paired as a device
-    /// with no person stays whose it was.
+    /// role and perhaps a person, a service, or an agent. A device paired as
+    /// a device with no person stays whose it was.
     ///
     /// What a key is paired as never changes: a key already admitted as a
-    /// service is paired again only as the same service, and a device only
-    /// with the same role. Anything else is refused with
+    /// service is paired again only as the same service, an agent only as
+    /// the same one for the same person, and a device only with the same
+    /// role. Anything else is refused with
     /// [`io::ErrorKind::InvalidInput`] and changes nothing; unpair the key
     /// and pair it anew. Otherwise as [`PeerSet::insert_for`].
     pub fn insert_as(&self, peer: PeerId, scope: Scope, paired: PairedAs) -> io::Result<bool> {
@@ -994,8 +1018,10 @@ impl Authorizer for PeerSet {
         };
         let verdict = verdict.and_then(|paired| {
             let mut claims = paired.claims();
-            if let (Some(household), PairedAs::Device { person, .. }) = (&self.household, &paired) {
-                let Some(said) = household.claims(person.as_ref()) else {
+            let outsider = matches!(paired, PairedAs::Service(_));
+            if let (Some(household), false) = (&self.household, outsider) {
+                let person = paired.person();
+                let Some(said) = household.claims(person) else {
                     return Err(Denied(
                         "the gateway serves no device until setup has brought its household \
                          up to date"
@@ -1004,10 +1030,13 @@ impl Authorizer for PeerSet {
                 };
                 // Asked after the claims were read: a removal between the two
                 // refuses, and none is ever taken back.
-                if let Some(person) = person.as_ref().filter(|p| household.removed(p)) {
+                if let Some(person) = person.filter(|p| household.removed(p)) {
                     return Err(Denied(format!("{person} was removed from the household")));
                 }
-                if let Value::Map(entries) = &mut claims {
+                // An agent is no one in the household: what its person may
+                // do there is theirs to do.
+                let device = matches!(paired, PairedAs::Device { .. });
+                if let (true, Value::Map(entries)) = (device, &mut claims) {
                     entries.extend(said);
                 }
             }
@@ -1036,6 +1065,7 @@ fn describe(paired: &PairedAs) -> String {
         } => format!("a device with the role {role} at {origin}"),
         PairedAs::Device { role, .. } => format!("a device with the role {role}"),
         PairedAs::Service(name) => format!("the service {name}"),
+        PairedAs::Agent { name, acts_for } => format!("{acts_for}'s agent {name}"),
     }
 }
 
@@ -1113,6 +1143,11 @@ impl Inner {
                 PairedAs::Service(name) => {
                     text.push_str(&format!(" {PERSON_MARK}{SERVICE_WORD}{name}"));
                 }
+                PairedAs::Agent { name, acts_for } => {
+                    text.push_str(&format!(
+                        " {PERSON_MARK}{acts_for} {PERSON_MARK}{AGENT_WORD}{name}"
+                    ));
+                }
             }
             text.push('\n');
         }
@@ -1127,6 +1162,8 @@ type Parsed = (BTreeMap<PeerId, Scope>, BTreeMap<PeerId, PairedAs>);
 const ROLE_WORD: &str = "role:";
 /// What starts a service's name after the `@` in a peers file.
 const SERVICE_WORD: &str = "service:";
+/// What starts an agent's name after the `@` in a peers file.
+const AGENT_WORD: &str = "agent:";
 /// What starts a device's web origin after the `@` in a peers file.
 const ORIGIN_WORD: &str = "origin:";
 /// What stands in a peers file, after the `@`, for a scope of nothing, since
@@ -1135,12 +1172,12 @@ const NOTHING_WORD: &str = "scope:none";
 
 /// A peers file: each line a key, its rules, and words starting with `@`,
 /// which may stand anywhere after the key: at most one `@NAME` and one
-/// `@role:ROLE` and one `@origin:ORIGIN` for a device, or one
-/// `@service:NAME` alone; and `@scope:none` in place of rules, for a key
-/// that may use nothing. A device with
+/// `@role:ROLE` and one `@origin:ORIGIN` for a device, one `@service:NAME`
+/// alone, or one `@agent:NAME` and the `@NAME` it acts for; and
+/// `@scope:none` in place of rules, for a key that may use nothing. A device with
 /// no role is a [`Role::Preview`] one, as a file from before roles has.
-/// A node from before roles refuses a file that has them, rather than read
-/// a role or a service as a person's name.
+/// A node from before roles, or before agents, refuses a file that has them,
+/// rather than read one as a person's name.
 fn parse(text: &str) -> io::Result<Parsed> {
     let invalid = |why: String| io::Error::new(io::ErrorKind::InvalidData, why);
     let entries = text
@@ -1155,6 +1192,7 @@ fn parse(text: &str) -> io::Result<Parsed> {
             let (marked, rules): (Vec<&str>, Vec<&str>) =
                 words.partition(|word| word.starts_with(PERSON_MARK));
             let (mut person, mut role, mut service, mut origin) = (None, None, None, None);
+            let mut agent = None;
             let mut nothing = false;
             for word in marked {
                 let word = &word[PERSON_MARK.len_utf8()..];
@@ -1176,6 +1214,12 @@ fn parse(text: &str) -> io::Result<Parsed> {
                     if service.replace(n).is_some() {
                         return Err(bad("more than one service"));
                     }
+                } else if let Some(name) = word.strip_prefix(AGENT_WORD) {
+                    let n = Person::new(name)
+                        .map_err(|_| bad(&format!("{name:?} is not an agent's name")))?;
+                    if agent.replace(n).is_some() {
+                        return Err(bad("more than one agent"));
+                    }
                 } else {
                     let p = Person::new(word).map_err(|e| bad(&e.to_string()))?;
                     if person.replace(p).is_some() {
@@ -1184,6 +1228,15 @@ fn parse(text: &str) -> io::Result<Parsed> {
                 }
             }
             let paired = match (service, person, role, origin) {
+                (None, Some(acts_for), None, None) if agent.is_some() => PairedAs::Agent {
+                    name: agent.expect("there is one"),
+                    acts_for,
+                },
+                _ if agent.is_some() => {
+                    return Err(bad(
+                        "an agent acts for a person, and has no role or origin of a device's",
+                    ));
+                }
                 (Some(name), None, None, None) => PairedAs::Service(name),
                 (Some(_), _, _, _) => {
                     return Err(bad(
@@ -1528,9 +1581,13 @@ mod tests {
     }
 
     fn ask(set: &PeerSet, peer: PeerId) -> Caller {
+        ask_for(set, peer, "dot").unwrap()
+    }
+
+    fn ask_for(set: &PeerSet, peer: PeerId, app: &str) -> Result<Caller, Denied> {
         let req = AuthRequest {
             peer,
-            app: "dot",
+            app,
             method: "household.state",
             credential: None,
         };
@@ -1538,7 +1595,6 @@ mod tests {
             .build()
             .unwrap()
             .block_on(set.authorize(req))
-            .unwrap()
     }
 
     #[test]
@@ -2084,6 +2140,121 @@ mod tests {
             assert_eq!(e.kind(), io::ErrorKind::InvalidData, "{bad}");
         }
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn an_agent_acts_for_its_person_and_is_not_them() {
+        use crate::household::{Given, Household};
+        let dir = std::env::temp_dir().join(format!("kuri-link-agent-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("peers");
+        let person = |name: &str| Person::new(name).unwrap();
+        let agent = |name: &str, whom: &str| PairedAs::Agent {
+            name: person(name),
+            acts_for: person(whom),
+        };
+        let key = NodeKey::generate().public();
+        let scope = Scope::only(["pub-build"]).unwrap();
+        let set = PeerSet::open(&path).unwrap();
+        set.insert_as(key, scope.clone(), agent("tinker", "ana"))
+            .unwrap();
+
+        // It says whom it acts for, and is no one itself.
+        let caller = ask_for(&set, key, "pub-build").unwrap();
+        let text = |s: &str| Value::Text(s.into());
+        let claims = Value::Map(vec![
+            (text("agent"), text("tinker")),
+            (text("for"), text("ana")),
+            (text("role"), text("agent")),
+        ]);
+        assert_eq!(caller.claims, claims);
+        let (name, acts_for) = (person("tinker"), person("ana"));
+        assert_eq!(caller.agent(), Some(crate::Agent { name, acts_for }));
+        let as_others = (caller.person(), caller.role(), caller.service());
+        assert_eq!(as_others, (None, None, None));
+
+        // What it is paired as never changes.
+        for other in [
+            agent("tinker", "bo"),
+            agent("other", "ana"),
+            PairedAs::device(Role::App, Some(person("ana"))),
+            PairedAs::Service(person("tinker")),
+        ] {
+            let e = set.insert_as(key, Scope::all(), other).unwrap_err();
+            assert_eq!(e.kind(), io::ErrorKind::InvalidInput);
+        }
+        let e = set.insert_for(key, Scope::all(), Some(person("ana")));
+        assert_eq!(e.unwrap_err().kind(), io::ErrorKind::InvalidInput);
+        assert!(!set.relays(&key, Some("https://page.example")));
+        assert!(set.relays(&key, None));
+
+        // The file keeps it, with its scope and with none.
+        let line = format!("{key} pub-build @ana @agent:tinker\n");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), line);
+        set.rescope(key, Scope::none()).unwrap();
+        let read = PeerSet::open(&path).unwrap();
+        assert_eq!(read.paired_as(&key), Some(agent("tinker", "ana")));
+        assert_eq!(read.scope(&key), Some(Scope::none()));
+        read.rescope(key, scope).unwrap();
+
+        // It is served when ana's devices are, and nothing the household
+        // says of her is said of it.
+        let household = Household::open(dir.join("household")).unwrap();
+        let given = |words: [&str; 1]| Given::from_words(1, words).unwrap();
+        household.set(given(["ana=owner"])).unwrap();
+        let set = PeerSet::open(&path).unwrap().with_household(household);
+        assert_eq!(ask_for(&set, key, "pub-build").unwrap().claims, claims);
+        assert!(set.allows(&key, "pub-build", "make"));
+        let held = Household::open(dir.join("household")).unwrap();
+        let set = PeerSet::open(&path).unwrap().with_household(held.clone());
+        assert!(ask_for(&set, key, "pub-build").is_err(), "held");
+        assert!(!set.allows(&key, "pub-build", "make"));
+        held.set(Given::from_words(2, ["ana=removed"]).unwrap())
+            .unwrap();
+        let e = ask_for(&set, key, "pub-build").unwrap_err();
+        assert!(e.0.contains("removed"), "{e}");
+        assert!(!set.allows(&key, "pub-build", "make") && !set.relays(&key, None));
+        let other = NodeKey::generate().public();
+        let e = set.insert_as(other, Scope::all(), agent("tinker", "ana"));
+        assert_eq!(e.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+
+        for bad in [
+            "@agent:tinker",
+            "@ana @agent:Tinker",
+            "@ana @agent:tinker @agent:other",
+            "@ana @agent:tinker @role:app",
+            "@ana @agent:tinker @service:setup",
+            "@ana @agent:tinker @origin:https://setup.example",
+        ] {
+            std::fs::write(&path, format!("{key} {bad}\n")).unwrap();
+            let e = PeerSet::open(&path).unwrap_err();
+            assert_eq!(e.kind(), io::ErrorKind::InvalidData, "{bad}");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Claims that say anything beside an agent's own are no agent's.
+    #[test]
+    fn a_caller_is_an_agent_only_by_whole_claims() {
+        let text = |s: &str| Value::Text(s.into());
+        let whole = [("agent", "tinker"), ("for", "ana"), ("role", "agent")];
+        let caller = |claims: &[(&str, &str)]| Caller {
+            origin: Origin::InProcess,
+            claims: Value::Map(claims.iter().map(|(k, v)| (text(k), text(v))).collect()),
+        };
+        assert!(caller(&whole).agent().is_some());
+        for bad in [
+            &whole[..2],
+            &whole[1..],
+            &[whole[0], whole[2]],
+            &[whole[0], whole[1], ("role", "app")],
+            &[&whole[..], &[("person", "ana")]].concat(),
+            &[&whole[..], &[("service", "setup")]].concat(),
+            &[&whole[..], &[("for", "bo")]].concat(),
+            &[whole[0], ("for", "Ana"), whole[2]],
+        ] {
+            assert_eq!(caller(bad).agent(), None, "{bad:?}");
+        }
     }
 
     /// Claims name a person only as one `person` entry holding a name that

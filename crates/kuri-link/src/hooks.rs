@@ -118,6 +118,25 @@ impl Caller {
             .flatten()
     }
 
+    /// The agent calling and whom it acts for, as the claims say:
+    /// `{"agent": NAME, "for": PERSON, "role": "agent"}` with no person and
+    /// no service, which a [`PeerSet`](crate::PeerSet) gives a key paired as
+    /// an agent. `None` for anything else.
+    ///
+    /// What an agent may do for its person is each back end's to say, method
+    /// by method. It is never the person: [`Caller::person`] is `None`.
+    pub fn agent(&self) -> Option<Agent> {
+        let (name, acts_for) = (self.text("agent")?, self.text("for")?);
+        let alone = !self.has("person") && !self.has("service");
+        if self.text("role") != Some("agent") || !alone {
+            return None;
+        }
+        Some(Agent {
+            name: Person::new(name).ok()?,
+            acts_for: Person::new(acts_for).ok()?,
+        })
+    }
+
     /// The text the claims hold under `key`, if they hold exactly one entry
     /// for it and it is text.
     fn text(&self, key: &str) -> Option<&str> {
@@ -143,6 +162,15 @@ impl Caller {
             .iter()
             .any(|(k, _)| matches!(k, Value::Text(k) if k == key))
     }
+}
+
+/// An agent as it calls ([`Caller::agent`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Agent {
+    /// Its name.
+    pub name: Person,
+    /// The person it acts for.
+    pub acts_for: Person,
 }
 
 /// A refusal, with a reason the caller is shown.

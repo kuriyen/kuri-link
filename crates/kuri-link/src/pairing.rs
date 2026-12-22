@@ -635,7 +635,8 @@ fn scope_claims(ticket: &Outstanding, id: String) -> Value {
 
 /// What the ticket pairs its device as, in the door's claims: `person` for
 /// a ticket from before roles; `role`, and `person` if named, for a device;
-/// `service` for a service.
+/// `service` for a service; `agent`, and the `person` it acts for, for an
+/// agent.
 fn pairs_entries(ticket: &Outstanding) -> Vec<(Value, Value)> {
     let text = |s: &str| Value::Text(s.into());
     match &ticket.pairs {
@@ -654,6 +655,10 @@ fn pairs_entries(ticket: &Outstanding) -> Vec<(Value, Value)> {
             .chain(origin.iter().map(|o| (text("origin"), text(o.as_str()))))
             .collect(),
         Pairs::As(PairedAs::Service(name)) => vec![(text("service"), text(name.as_str()))],
+        Pairs::As(PairedAs::Agent { name, acts_for }) => vec![
+            (text("agent"), text(name.as_str())),
+            (text("person"), text(acts_for.as_str())),
+        ],
     }
 }
 
@@ -723,7 +728,13 @@ fn claimed_scope(claims: &Value) -> Result<Option<(Scope, Pairs)>, AppError> {
     let origin = one("origin")?
         .map(|o| WebOrigin::new(o).map_err(|_| malformed()))
         .transpose()?;
+    let agent = one("agent")?.map(name).transpose()?;
     let pairs = match (one("service")?, role, origin) {
+        (None, None, None) if agent.is_some() => Pairs::As(PairedAs::Agent {
+            name: agent.expect("there is one"),
+            acts_for: person.ok_or_else(malformed)?,
+        }),
+        _ if agent.is_some() => return Err(malformed()),
         (Some(service), None, None) if person.is_none() => {
             Pairs::As(PairedAs::Service(name(service)?))
         }
@@ -1083,6 +1094,17 @@ mod tests {
                 (text("person"), text("ana")),
             ],
             vec![(text("service"), text("Setup"))],
+            vec![(text("agent"), text("tinker"))],
+            vec![
+                (text("agent"), text("tinker")),
+                (text("person"), text("ana")),
+                (text("role"), text("app")),
+            ],
+            vec![
+                (text("agent"), text("tinker")),
+                (text("person"), text("ana")),
+                (text("service"), text("setup")),
+            ],
         ] {
             let claims = Value::Map([vec![(text("scope"), Value::Null)], bad].concat());
             assert!(claimed_scope(&claims).is_err(), "{claims:?}");

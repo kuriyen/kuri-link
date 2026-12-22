@@ -323,6 +323,34 @@ async fn a_back_end_hears_each_devices_role_and_each_services_name() {
     home.shutdown().await;
 }
 
+/// An agent pairs with a ticket as a phone does, and what it says through the
+/// gateway names whom it acts for, never as the caller.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_agent_pairs_by_ticket_and_is_no_one_to_a_back_end() {
+    let phones = Pairing::new(PeerSet::new());
+    let gateway = Gateway::new(PeerSet::new());
+    let home = gateway_node(&gateway, &phones, NodeKey::generate()).await;
+    let library = paired_back_end(&gateway, &home, NodeKey::generate(), "library").await;
+    let tinker = phone().await;
+    let paired = PairedAs::Agent {
+        name: Person::new("tinker").unwrap(),
+        acts_for: Person::new("ana").unwrap(),
+    };
+    let ticket = phones.issue_as(
+        home.bound_addr(),
+        MINUTE,
+        Scope::only([APP]).unwrap(),
+        paired.clone(),
+    );
+    tinker.pair(&ticket).await.expect("the agent pairs");
+    assert_eq!(phones.peers().paired_as(&tinker.id()), Some(paired));
+    assert_eq!(what(&tinker, &home).await, (None, None));
+    assert_eq!(whose(&tinker, &home).await, None);
+    tinker.shutdown().await;
+    library.shutdown().await;
+    home.shutdown().await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn phones_and_back_ends_each_keep_to_their_own_door() {
     let phones = Pairing::new(PeerSet::new());
