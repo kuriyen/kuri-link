@@ -259,7 +259,19 @@ async fn a_client_dials_again_once_its_connection_is_lost() {
     .await
     .expect("a lost connection has no path");
 
-    let server = serve(socket).await.unwrap();
+    // Another test, asking for any free port, may hold this one meanwhile.
+    let server = tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            match serve(socket).await {
+                Err(kuri_link::Error::Bind(_)) => {
+                    tokio::time::sleep(Duration::from_millis(100)).await
+                }
+                bound => return bound.unwrap(),
+            }
+        }
+    })
+    .await
+    .expect("the port is free again");
     // Requests that find the connection lost together all get through.
     let calls = (0..8).map(|_| {
         let (client, hi) = (client.clone(), hi.clone());
