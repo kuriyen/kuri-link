@@ -559,6 +559,26 @@ that also name a person. So a back end served only to one service can tell
 that service from every device. In a peers file a device's role is the word
 `@role:ROLE`, and a service is `@service:NAME` alone.
 
+One node is enough for a back end that also calls through its gateway. Pair it
+twice: with the back end's ticket (`Node::pair_gateway`, the gateway's `pair
+back-end`), so that it may serve, and with the service's (`Node::pair`), so
+that it may call. Then dial the gateway with `Node::connect`, as a device
+does:
+
+```rust
+let node = Node::builder()
+    .secret_key(key)
+    .behind_gateway(gateway.clone())
+    .serve("facade", methods)
+    .bind()
+    .await?;
+// Once each, on the first start:
+node.pair_gateway(&back_end_ticket).await?;
+node.pair(&service_ticket).await?;
+
+let library = node.connect(gateway, "library").await?;
+```
+
 **A program that acts for a person is paired as an agent.** A program a
 language model drives is not its person's device: what it was told to do may
 come from text it read somewhere. Pair it with a ticket from
@@ -819,13 +839,16 @@ within 5 to 6 seconds, that the gateway crashed and came back, and registers
 again. Until it has, the gateway answers requests for its apps with the fault
 `unavailable`. It sends a keep-alive every second and gives up on the
 connection after 4 seconds of silence, which suits a back end on the
-gateway's own network. One that reaches its gateway through a relay, or over
-WiFi that drops out, registers again whenever nothing passes for 3 to 4
-seconds, with `unavailable` meanwhile. It dials again a second after each such
-loss, however short the registration held. While the gateway cannot be
-reached, the waits between tries double, up to 30 seconds; when the back end's
-own network changes, as when its WiFi comes back, it dials at once. A gateway
-whose own network comes back is found at the next try.
+gateway's own network. Only the connection it serves on is given up that
+soon: those the same node makes with `Node::connect`, to the gateway or to
+any peer, last through 30 seconds of silence, as a device's do. A back end
+that reaches its gateway through a relay, or over WiFi that drops out,
+registers again whenever nothing passes for 3 to 4 seconds, with
+`unavailable` meanwhile. It dials again a second after each such loss,
+however short the registration held. While the gateway cannot be reached, the
+waits between tries double, up to 30 seconds; when the back end's own network
+changes, as when its WiFi comes back, it dials at once. A gateway whose own
+network comes back is found at the next try.
 
 `client.path()` reports the path requests use now, `LinkRoute.direct` or
 `LinkRoute.relay`, with its round-trip time; it is `null` in process and while

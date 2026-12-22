@@ -295,6 +295,11 @@ with ALPN kuri-link/1/<app>    pairing and authorizer       and register their a
   next to the code it scans. A device that has no other way in, such as a web
   page, gets a ticket with a temporary key, which the relay carries while the
   ticket is live (see [Pairing through a relay](#pairing-through-a-relay-tickets-with-a-temporary-key)).
+- **A back end that calls others does so on the same node.** It is then
+  paired twice under one key: with the gateway's back ends, to serve, and
+  with the devices, as a service's client, to call. The two are separate
+  connections, each let in by its own set, so neither gives what the other
+  does not.
 - **An app name belongs to one back end.** The gateway records which back end
   key first registered each app. A restarted back end, same key, replaces its
   own registration; another key is refused that name until the owner unpairs
@@ -332,9 +337,11 @@ with ALPN kuri-link/1/<app>    pairing and authorizer       and register their a
   until its connection times out. A back end therefore sets that timeout to
   4 seconds, instead of the 30 that suit a phone on a weak network, and sends
   a keep-alive every second, so that a quiet connection stays up; the shorter
-  of the two ends' timeouts applies. When it registers again on a new
-  connection, as after a restart, the gateway closes the old one at once, and
-  requests still on it fail instead of waiting.
+  of the two ends' timeouts applies. It sets this on its connection to the
+  gateway and on no other: what else the node dials may be quiet for as long
+  as any peer. When it registers again on a new connection, as after a
+  restart, the gateway closes the old one at once, and requests still on it
+  fail instead of waiting.
 - **So is a gateway that crashed.** A gateway started in place of one that
   crashed does not know the old connections, and until a back end registers
   again, the gateway answers requests for its apps `unavailable`. The same

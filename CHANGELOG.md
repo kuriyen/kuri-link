@@ -23,6 +23,13 @@ published, so an app with a Flutter front end depends on a tag.
 
 ## Unreleased
 
+- **A back end's short timeout is its uplink's alone.** A node behind a
+  gateway gave up every connection it made after 4 seconds of silence, also
+  those to other peers, so a long transfer from a peer that paused broke off.
+  Only the connection it registers on does now; the others wait 30 seconds,
+  as any node's do. So a back end that also calls through its gateway needs
+  one node, not a second one with the same key.
+
 ## 0.8.0 — 2026-12-22
 
 - **A program that acts for a person can be paired as an agent.**

@@ -15,8 +15,8 @@ use ciborium::Value;
 #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
 use iroh::endpoint::BindOpts;
 use iroh::endpoint::{
-    presets, ConnectError, ConnectingError, Connection, ConnectionError, PortmapperConfig,
-    QuicTransportConfig, TransportErrorCode, VarInt,
+    presets, ConnectError, ConnectOptions, ConnectingError, Connection, ConnectionError,
+    PortmapperConfig, TransportErrorCode, VarInt,
 };
 use iroh::protocol::{AcceptError, ProtocolHandler, Router};
 use iroh::{Endpoint, RelayMode, TransportAddr, Watcher};
@@ -342,6 +342,13 @@ impl NodeBuilder {
     /// vouches for, with the gateway's claims. With
     /// [`NodeBuilder::authorizer`], that authorizer decides as well, and its
     /// caller is the one the service sees.
+    ///
+    /// The node may also call others with [`Node::connect`], as any node
+    /// does: a peer elsewhere, or another back end through this same gateway,
+    /// once its key is paired there as a service's client as well (see
+    /// [`PairedAs::Service`](crate::PairedAs::Service)). Only the connection
+    /// it registers on gives up after a few seconds without a word from the
+    /// gateway; those it calls on wait as long as any other node's.
     pub fn behind_gateway(mut self, gateway: PeerAddr) -> Self {
         self.behind = Some(gateway);
         self
@@ -432,17 +439,6 @@ impl NodeBuilder {
         let mut builder = Endpoint::builder(presets::Minimal);
         if !iroh_maps {
             builder = builder.portmapper_config(PortmapperConfig::Disabled);
-        }
-        if self.behind.is_some() {
-            let idle = crate::uplink::IDLE_TIMEOUT
-                .try_into()
-                .expect("a few seconds fit an idle timeout");
-            builder = builder.transport_config(
-                QuicTransportConfig::builder()
-                    .max_idle_timeout(Some(idle))
-                    .keep_alive_interval(crate::uplink::KEEP_ALIVE)
-                    .build(),
-            );
         }
         if let Some(key) = self.key {
             builder = builder.secret_key(key.into_iroh());
@@ -764,7 +760,8 @@ impl Node {
     /// up by then, while this side cannot tell until a request goes unheard.
     pub async fn connect(&self, addr: impl Into<PeerAddr>, app: &str) -> Result<Client, Error> {
         let addr = addr.into();
-        let conn = dial(&self.endpoint, &addr, app, self.waker.as_deref()).await?;
+        let options = ConnectOptions::new();
+        let conn = dial(&self.endpoint, &addr, app, self.waker.as_deref(), options).await?;
         let remote = Arc::new(Remote {
             endpoint: self.endpoint.clone(),
             id: addr.id,
@@ -835,19 +832,25 @@ impl Node {
     }
 }
 
-/// Connects to `app` at `addr`. On failure, `waker` gets one chance to wake
-/// the peer before a single retry.
+/// Connects to `app` at `addr`, with `options` for this connection alone. On
+/// failure, `waker` gets one chance to wake the peer before a single retry.
 pub(crate) async fn dial(
     endpoint: &Endpoint,
     addr: &PeerAddr,
     app: &str,
     waker: Option<&dyn Waker>,
+    options: ConnectOptions,
 ) -> Result<Connection, Error> {
     let target = addr.to_iroh();
     let alpn = crate::alpn(app);
     let local = only_local(addr);
     let connect = || async {
-        let attempt = endpoint.connect(target.clone(), &alpn);
+        let attempt = async {
+            let connecting = endpoint
+                .connect_with_opts(target.clone(), &alpn, options.clone())
+                .await?;
+            Ok::<_, ConnectError>(connecting.await?)
+        };
         let done = if local {
             match n0_future::time::timeout(LOCAL_DIAL, attempt).await {
                 Ok(done) => done,
@@ -998,9 +1001,16 @@ impl Remote {
             return Ok(conn);
         }
         let addr = self.addr.borrow().clone();
-        let conn = dial(&self.endpoint, &addr, &self.app, self.waker.as_deref())
-            .await
-            .map_err(|e| WireError::Stream(e.to_string()))?;
+        let waker = self.waker.as_deref();
+        let conn = dial(
+            &self.endpoint,
+            &addr,
+            &self.app,
+            waker,
+            ConnectOptions::new(),
+        )
+        .await
+        .map_err(|e| WireError::Stream(e.to_string()))?;
         *lock(&self.link) = Link::new(conn.clone());
         Ok(conn)
     }

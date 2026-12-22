@@ -6,7 +6,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use ciborium::Value;
-use iroh::endpoint::{Connection, ConnectionError, RecvStream, SendStream, VarInt};
+use iroh::endpoint::{
+    ConnectOptions, Connection, ConnectionError, QuicTransportConfig, RecvStream, SendStream,
+    VarInt,
+};
 use iroh::{Endpoint, Watcher};
 use tokio::sync::{watch, Notify};
 
@@ -40,12 +43,27 @@ const HELD: Duration = Duration::from_secs(30);
 /// timer once more when the back end sends its next keep-alive, so the back
 /// end notices within [`KEEP_ALIVE`] and this, and registers again a wait
 /// later.
-pub(crate) const IDLE_TIMEOUT: Duration = Duration::from_secs(4);
+///
+/// Only the connection to the gateway has it (see [`transport`]). The node's
+/// other connections keep iroh's timeout, for peers that may well be quiet
+/// for longer.
+const IDLE_TIMEOUT: Duration = Duration::from_secs(4);
 
 /// How often a back end, with nothing else to send, tells its gateway that it
 /// is there. Both run all the time and mostly share a network, so this can be
 /// far more often than iroh's 5 seconds, which suit a phone's battery.
-pub(crate) const KEEP_ALIVE: Duration = Duration::from_secs(1);
+const KEEP_ALIVE: Duration = Duration::from_secs(1);
+
+/// The transport settings of a back end's connection to its gateway.
+fn transport() -> QuicTransportConfig {
+    let idle = IDLE_TIMEOUT
+        .try_into()
+        .expect("a few seconds fit an idle timeout");
+    QuicTransportConfig::builder()
+        .max_idle_timeout(Some(idle))
+        .keep_alive_interval(KEEP_ALIVE)
+        .build()
+}
 
 /// Where a back end behind a gateway stands with it. More cases may come, so
 /// a `match` on it needs a wildcard arm.
@@ -150,13 +168,14 @@ async fn run(
     registration: watch::Sender<Registration>,
     retry: Arc<Notify>,
 ) {
+    let transport = ConnectOptions::new().with_transport_config(transport());
     let mut wait = FIRST_WAIT;
     // This device's own addresses, which change as its network goes and
     // comes back.
     let mut addrs = endpoint.watch_addr();
     loop {
         let addr = gateway.borrow().clone();
-        let ended = match dial(&endpoint, &addr, GATEWAY_APP, None).await {
+        let ended = match dial(&endpoint, &addr, GATEWAY_APP, None, transport.clone()).await {
             Ok(conn) => {
                 let ended = back_end.clone().serve(&conn, &gateway, &registration).await;
                 conn.close(VarInt::from_u32(0), b"");
