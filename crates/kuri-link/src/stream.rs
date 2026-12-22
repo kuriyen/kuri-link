@@ -10,6 +10,7 @@ use std::task::{ready, Context, Poll, Waker};
 
 use iroh::endpoint::{ReadError, RecvStream, SendStream, StoppedError, VarInt, WriteError};
 use tokio::io::{AsyncRead, AsyncWrite, DuplexStream, ReadBuf, ReadHalf, WriteHalf};
+use tokio::sync::watch;
 
 use crate::node::lock;
 use crate::BoxFuture;
@@ -17,9 +18,9 @@ use crate::BoxFuture;
 /// The code a reading half stops with when it is dropped before the end of
 /// the stream: no reason given.
 ///
-/// Codes 0 to 15 are Kuri Link's own: this one, [`STREAM_FAILED`] and
-/// [`STREAM_BROKEN`], and what later versions add. An application that gives
-/// codes meanings of its own takes them from 16 on.
+/// Codes 0 to 15 are Kuri Link's own: the ones here, and what later versions
+/// add. An application that gives codes meanings of its own takes them from
+/// 16 on.
 pub const STREAM_DROPPED: u32 = 0;
 
 /// The code a stream ends with when what was serving it failed, or panicked:
@@ -30,11 +31,23 @@ pub const STREAM_FAILED: u32 = 1;
 /// other end.
 pub const STREAM_BROKEN: u32 = 2;
 
+/// The code a stream ends with, on both sides, once its caller may no longer
+/// have it: the device was unpaired, its person left the household, or the
+/// application was taken from it. The next request is refused, and says why.
+pub const STREAM_DENIED: u32 = 3;
+
+/// The code a stream ends with, on both sides, when what its caller claims
+/// changed, such as whether its person is a minor. The caller may have it, and
+/// only has to open it again: the method then gets the claims as they are.
+pub const STREAM_CLAIMS_CHANGED: u32 = 4;
+
 /// What `code` says, if it is one of Kuri Link's own.
 fn reason(code: u32) -> Option<&'static str> {
     match code {
         STREAM_FAILED => Some("what served it failed"),
         STREAM_BROKEN => Some("the connection to the other end was lost"),
+        STREAM_DENIED => Some("its caller may no longer have it"),
+        STREAM_CLAIMS_CHANGED => Some("what its caller claims has changed; open it again"),
         _ => None,
     }
 }
@@ -156,13 +169,37 @@ impl Duplex {
 
     fn over_quic(send: SendStream, recv: RecvStream, over: Option<Received>) -> Duplex {
         Duplex {
-            send: Box::new(QuicSend {
-                stream: send,
-                over: None,
-                stopped: None,
-            }),
+            send: Box::new(QuicSend::new(send)),
             recv: Box::new(QuicRecv { stream: recv, over }),
         }
+    }
+
+    /// A stream to a peer for a handler to have, and what ends it under the
+    /// handler.
+    pub(crate) fn lend(send: SendStream, recv: RecvStream) -> (Duplex, Lent) {
+        let send = Arc::new(Mutex::new(Slot {
+            half: QuicSend::new(send),
+            waiting: None,
+        }));
+        let recv = Arc::new(Mutex::new(Slot {
+            half: QuicRecv {
+                stream: recv,
+                over: None,
+            },
+            waiting: None,
+        }));
+        let (held, holds) = watch::channel(());
+        let io = Duplex {
+            send: Box::new(Borrowed {
+                slot: send.clone(),
+                _holds: holds.clone(),
+            }),
+            recv: Box::new(Borrowed {
+                slot: recv.clone(),
+                _holds: holds,
+            }),
+        };
+        (io, Lent { send, recv, held })
     }
 
     /// Ends both directions with an error: resets `send` and stops `recv`,
@@ -303,6 +340,14 @@ struct QuicSend {
 }
 
 impl QuicSend {
+    fn new(stream: SendStream) -> QuicSend {
+        QuicSend {
+            stream,
+            over: None,
+            stopped: None,
+        }
+    }
+
     /// Takes note that the other end stopped reading. Answering that with a
     /// reset frees the stream on both ends now, instead of when this half is
     /// dropped.
@@ -425,6 +470,166 @@ impl RecvHalf for QuicRecv {
             // Fails only when the stream has ended already.
             let _ = self.stream.stop(VarInt::from_u32(code));
         }
+    }
+}
+
+// ---- Over QUIC, and lent to a handler ----
+
+/// What stays with this node of a stream that a handler has. The halves can be
+/// anywhere by then, waited on by tasks that know of nothing else.
+pub(crate) struct Lent {
+    send: Arc<Mutex<Slot<QuicSend>>>,
+    recv: Arc<Mutex<Slot<QuicRecv>>>,
+    /// Closed once both halves were dropped.
+    held: watch::Sender<()>,
+}
+
+impl Lent {
+    /// Finishes when the stream is over: both halves were dropped, and what
+    /// was sent has arrived, or the other end is gone.
+    pub(crate) async fn over(&self) {
+        self.held.closed().await;
+        let delivered = {
+            let send = &lock(&self.send).half;
+            matches!(send.over, Some(Sent::Finished)).then(|| send.stream.stopped())
+        };
+        if let Some(delivered) = delivered {
+            let _ = delivered.await;
+        }
+    }
+
+    /// Ends the stream on both sides with `code`, wherever the halves are,
+    /// and drops what was sent and has not arrived. To the handler it is as
+    /// if the other end had ended it.
+    pub(crate) fn cut(&self, code: u32) {
+        cut(&self.send, code);
+        cut(&self.recv, code);
+    }
+}
+
+fn cut<H: QuicHalf>(slot: &Mutex<Slot<H>>, code: u32) {
+    let mut slot = lock(slot);
+    slot.half.cut(code);
+    let waiting = slot.waiting.take();
+    drop(slot);
+    if let Some(waker) = waiting {
+        waker.wake();
+    }
+}
+
+struct Slot<H> {
+    half: H,
+    /// Who waits for the half. QUIC wakes no one for what this end does to a
+    /// stream itself.
+    waiting: Option<Waker>,
+}
+
+trait QuicHalf: Send + Unpin {
+    /// Ends the half because its holder dropped it.
+    fn let_go(&mut self);
+
+    /// Ends it with `code`, as the other end does.
+    fn cut(&mut self, code: u32);
+}
+
+impl QuicHalf for QuicSend {
+    fn let_go(&mut self) {
+        if std::thread::panicking() {
+            self.reset(STREAM_FAILED);
+        } else if self.over.is_none() {
+            self.over = Some(Sent::Finished);
+            // Fails only when the stream has ended already.
+            let _ = self.stream.finish();
+        }
+    }
+
+    fn cut(&mut self, code: u32) {
+        // Also one that was shut down: what it sent may still be on the way.
+        let _ = self.stream.reset(VarInt::from_u32(code));
+        self.over.get_or_insert(Sent::Stopped(code));
+    }
+}
+
+impl QuicHalf for QuicRecv {
+    fn let_go(&mut self) {
+        self.stop(STREAM_DROPPED);
+    }
+
+    fn cut(&mut self, code: u32) {
+        self.stop(code);
+        if let Some(Received::Stopped) = self.over {
+            self.over = Some(Received::Reset(code));
+        }
+    }
+}
+
+/// A half of a stream as a handler has it.
+struct Borrowed<H: QuicHalf> {
+    slot: Arc<Mutex<Slot<H>>>,
+    /// Dropped with the half.
+    _holds: watch::Receiver<()>,
+}
+
+impl<H: QuicHalf> Borrowed<H> {
+    fn poll<T>(
+        &self,
+        cx: &mut Context<'_>,
+        poll: impl FnOnce(Pin<&mut H>, &mut Context<'_>) -> Poll<T>,
+    ) -> Poll<T> {
+        let mut slot = lock(&self.slot);
+        let polled = poll(Pin::new(&mut slot.half), cx);
+        slot.waiting = polled.is_pending().then(|| cx.waker().clone());
+        polled
+    }
+}
+
+impl<H: QuicHalf> Drop for Borrowed<H> {
+    fn drop(&mut self) {
+        lock(&self.slot).half.let_go();
+    }
+}
+
+impl AsyncWrite for Borrowed<QuicSend> {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        self.poll(cx, |half, cx| half.poll_write(cx, buf))
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.poll(cx, |half, cx| half.poll_flush(cx))
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.poll(cx, |half, cx| half.poll_shutdown(cx))
+    }
+}
+
+impl SendHalf for Borrowed<QuicSend> {
+    fn reset(&mut self, code: u32) {
+        lock(&self.slot).half.reset(code);
+    }
+
+    fn poll_closed(&mut self, cx: &mut Context<'_>) -> Poll<io::Error> {
+        self.poll(cx, |half, cx| half.get_mut().poll_closed(cx))
+    }
+}
+
+impl AsyncRead for Borrowed<QuicRecv> {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        self.poll(cx, |half, cx| half.poll_read(cx, buf))
+    }
+}
+
+impl RecvHalf for Borrowed<QuicRecv> {
+    fn stop(&mut self, code: u32) {
+        lock(&self.slot).half.stop(code);
     }
 }
 

@@ -32,6 +32,7 @@ use crate::hooks::{AuthRequest, Authorizer, Caller, DenyAll, Origin, Waker};
 use crate::pairing::{Pairing, PAIR_APP};
 use crate::portmap::{is_global, is_public, PortMapper};
 use crate::service::{from_value, to_value, AppError, Service};
+use crate::standing::{AskedOnce, Request, Standing, WithPaired};
 use crate::stream::{code_of, Duplex, STREAM_BROKEN};
 use crate::uplink::{Registration, Uplink};
 use crate::wire::{
@@ -370,7 +371,11 @@ impl NodeBuilder {
         }
         let own_authorizer = self.authorizer.clone();
         let authorizer: Arc<dyn Authorizer> = match (self.authorizer, &self.pairing) {
-            (Some(authorizer), _) => authorizer,
+            (Some(own), Some(pairing)) => Arc::new(WithPaired {
+                own,
+                paired: pairing.peers().clone(),
+            }),
+            (Some(own), None) => own,
             (None, Some(pairing)) => Arc::new(pairing.peers().clone()),
             (None, None) => Arc::new(DenyAll),
         };
@@ -410,7 +415,7 @@ impl NodeBuilder {
             apps.push((
                 PAIR_APP.into(),
                 Target::Service(Arc::new(pairing.service())),
-                Arc::new(pairing),
+                Arc::new(AskedOnce(pairing)),
             ));
         }
         if let Some(gateway) = &self.gateway {
@@ -424,7 +429,7 @@ impl NodeBuilder {
             apps.push((
                 GATEWAY_APP.into(),
                 Target::Door(Arc::new(back_ends.service()), gateway.clone()),
-                Arc::new(back_ends),
+                Arc::new(AskedOnce(back_ends)),
             ));
         }
         let serves = !apps.is_empty();
@@ -1618,8 +1623,8 @@ impl AppHandler {
             method: &header.method,
             credential: header.cred.as_deref().map(|c| c.as_slice()),
         };
-        let caller = match self.authorizer.authorize(request).await {
-            Ok(caller) => caller,
+        let (caller, standing) = match Standing::ask(&self.authorizer, request, header.op).await {
+            Ok(admitted) => admitted,
             Err(denied) => {
                 return refuse(&mut send, Fault::new(FaultCode::Denied, denied.0), max).await
             }
@@ -1637,15 +1642,19 @@ impl AppHandler {
             return refuse(&mut send, fault, max).await;
         }
 
+        let request = Request {
+            caller,
+            header,
+            send,
+            recv,
+            max,
+            standing,
+        };
         match &self.target {
             Target::Service(service) | Target::Door(service, _) => {
-                dispatch(service.clone(), caller, header, send, recv, max).await
+                dispatch(service.clone(), request).await
             }
-            Target::Forward(gateway) => {
-                gateway
-                    .forward(&self.app, caller, header, send, recv, max)
-                    .await
-            }
+            Target::Forward(gateway) => gateway.forward(&self.app, request).await,
         }
     }
 }
@@ -1678,35 +1687,72 @@ pub(crate) async fn read_header(
     Ok(Some(header))
 }
 
-/// Runs an authorized request on `service` and answers it.
-pub(crate) async fn dispatch(
-    service: Arc<dyn Service>,
-    caller: Caller,
-    header: Header,
-    mut send: iroh::endpoint::SendStream,
-    recv: iroh::endpoint::RecvStream,
-    max: usize,
-) -> Result<(), WireError> {
+/// Runs an authorized request on `service` and answers it. Ends it once its
+/// caller may no longer have it; what the service does for it runs on, and
+/// finds its stream ended.
+pub(crate) async fn dispatch(service: Arc<dyn Service>, request: Request) -> Result<(), WireError> {
+    let Request {
+        caller,
+        header,
+        mut send,
+        mut recv,
+        max,
+        mut standing,
+    } = request;
     match header.op {
         Op::Call => {
-            let reply = match service.call(caller, header.method, header.args).await {
-                Ok(value) => Reply::Ok(value),
-                Err(e) => Reply::Err(fault_of(e)),
+            let mut call = service.call(caller, header.method, header.args);
+            let reply = tokio::select! {
+                biased;
+                lost = standing.lost() => {
+                    n0_future::task::spawn(call);
+                    return lost.end(&mut send, &mut recv, false, max).await;
+                }
+                reply = &mut call => match reply {
+                    Ok(value) => Reply::Ok(value),
+                    Err(e) => Reply::Err(fault_of(e)),
+                },
             };
-            write_frame(&mut send, &reply, max).await?;
-            send.finish().map_err(|e| WireError::Stream(e.to_string()))
+            let answer = async {
+                write_frame(&mut send, &reply, max).await?;
+                let finished = send.finish();
+                // A large answer may be on its way for a while.
+                let _ = send.stopped().await;
+                finished.map_err(|e| WireError::Stream(e.to_string()))
+            };
+            let lost = tokio::select! {
+                biased;
+                lost = standing.lost() => lost,
+                answered = answer => return answered,
+            };
+            lost.end(&mut send, &mut recv, true, max).await
         }
-        Op::Open => match service
-            .accept_open(caller, header.method, header.args)
-            .await
-        {
-            Ok(run) => {
-                write_frame(&mut send, &Reply::Ok(Value::Null), max).await?;
-                run(Duplex::quic(send, recv)).await;
-                Ok(())
+        Op::Open => {
+            let mut accept = service.accept_open(caller, header.method, header.args);
+            let accepted = tokio::select! {
+                biased;
+                lost = standing.lost() => {
+                    n0_future::task::spawn(accept);
+                    return lost.end(&mut send, &mut recv, false, max).await;
+                }
+                accepted = &mut accept => accepted,
+            };
+            let run = match accepted {
+                Ok(run) => run,
+                Err(e) => return refuse(&mut send, fault_of(e), max).await,
+            };
+            write_frame(&mut send, &Reply::Ok(Value::Null), max).await?;
+            let (io, lent) = Duplex::lend(send, recv);
+            n0_future::task::spawn(run(io));
+            tokio::select! {
+                biased;
+                lost = standing.lost() => lent.cut(lost.code()),
+                // Later than the handler, if it left the stream to another
+                // task or the caller is slow to read.
+                () = lent.over() => {}
             }
-            Err(e) => refuse(&mut send, fault_of(e), max).await,
-        },
+            Ok(())
+        }
     }
 }
 

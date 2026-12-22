@@ -9,9 +9,10 @@ use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 
 use kuri_link::{
-    CallError, FaultCode, Methods, Node, NodeKey, PeerAddr, Registration, RelayUrl, Relays, Ticket,
-    Value,
+    CallError, FaultCode, Methods, Node, NodeKey, PeerAddr, Registration, RelayUrl, Relays,
+    StreamError, Ticket, Value, STREAM_DENIED,
 };
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 const PROGRAM: &str = env!("CARGO_BIN_EXE_kuri-link-gateway");
 
@@ -144,9 +145,16 @@ async fn the_gateway_pairs_both_sides_and_forwards_between_them() {
         .relays(Relays::None)
         .serve(
             "echo",
-            Methods::new().typed("whoami", |caller, (): ()| async move {
-                Ok(caller.peer().map(|p| p.to_string()))
-            }),
+            Methods::new()
+                .typed("whoami", |caller, (): ()| async move {
+                    Ok(caller.peer().map(|p| p.to_string()))
+                })
+                // Has one thing to say, and stays for as long as it may.
+                .duplex("follow", |_caller, _args, mut io| async move {
+                    let _ = io.send.write_all(b"!").await;
+                    io.send.closed().await;
+                    Ok(())
+                }),
         )
         .behind_gateway(back_end_ticket.addr.clone())
         .bind()
@@ -185,8 +193,13 @@ async fn the_gateway_pairs_both_sides_and_forwards_between_them() {
         "{status}"
     );
 
+    let mut following = echo.open("follow", Value::Null).await.unwrap();
+    assert_eq!(following.recv.read_u8().await.unwrap(), b'!');
     let unpaired = command(&dir.0, &["unpair", &phone.id().to_string()]).unwrap();
     assert!(unpaired.contains("unpaired the phone"), "{unpaired}");
+    let ended = tokio::time::timeout(Duration::from_secs(10), following.recv.read_u8());
+    let e = ended.await.expect("the stream ends").unwrap_err();
+    assert_eq!(StreamError::of(&e), Some(StreamError::Reset(STREAM_DENIED)));
     let e = echo.call("whoami", Value::Null).await.unwrap_err();
     assert!(
         matches!(&e, CallError::Fault(f) if f.code == FaultCode::Denied),

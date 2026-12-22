@@ -4,9 +4,10 @@ use std::collections::HashSet;
 use std::io;
 use std::path::Path;
 
-use crate::addr::{NodeKey, PeerAddr, PeerId};
 use ciborium::Value;
+use tokio::sync::watch;
 
+use crate::addr::{NodeKey, PeerAddr, PeerId};
 use crate::peers::{Person, Role};
 use crate::BoxFuture;
 
@@ -183,9 +184,35 @@ pub struct Denied(pub String);
 ///
 /// Called for every request rather than once per connection, so a credential
 /// that expires or is revoked stops working on the next request, not the
-/// next reconnect.
+/// next reconnect. While a request is under way it is asked again at each
+/// change that [`changes`](Authorizer::changes) tells of, so a device that is
+/// unpaired, say, loses its open streams at once:
+///
+/// - an `open` stream whose caller is refused by now ends with an error on
+///   both sides, code [`STREAM_DENIED`](crate::STREAM_DENIED);
+/// - one whose caller is let in with other claims ends as well, with
+///   [`STREAM_CLAIMS_CHANGED`](crate::STREAM_CLAIMS_CHANGED), for its method
+///   went by the claims it was given at the start. So claims say who the
+///   caller is, and not, for example, when it asked;
+/// - a call that is refused by now has five seconds left to be answered, and
+///   is refused after that.
+///
+/// A request whose answer is what it was notices nothing.
 pub trait Authorizer: Send + Sync + 'static {
     fn authorize<'a>(&'a self, req: AuthRequest<'a>) -> BoxFuture<'a, Result<Caller, Denied>>;
+
+    /// What tells that [`authorize`](Authorizer::authorize) may answer
+    /// otherwise from now on: each send on one of these channels is such a
+    /// change, whomever it concerns. A [`PeerSet`](crate::PeerSet) names its
+    /// own and its household's.
+    ///
+    /// Called once for each request. With none, as by default, a request is
+    /// asked about only when it is made. On a node with
+    /// [`pairing`](crate::NodeBuilder::pairing), a change of the paired devices
+    /// counts whether it is named here or not.
+    fn changes(&self) -> Vec<watch::Receiver<()>> {
+        Vec::new()
+    }
 }
 
 /// Refuses everyone. The default, so a node serves nothing until it is told

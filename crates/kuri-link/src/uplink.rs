@@ -18,6 +18,7 @@ use crate::gateway::{GATEWAY_APP, REGISTER_METHOD};
 use crate::hooks::{AuthRequest, Authorizer, Caller, Origin};
 use crate::node::{dial, dispatch, fault_of, read_header, refuse, RESERVED_PREFIX};
 use crate::service::{AppError, Service};
+use crate::standing::{Request, Standing};
 use crate::wire::{read_frame, write_frame, Fault, FaultCode, Header, Op, Reply, WireError};
 
 /// The first wait before dialing the gateway again, doubled after each
@@ -342,11 +343,14 @@ impl BackEnd {
             return refuse(&mut send, fault, max).await;
         }
         let claims = header.claims.take().unwrap_or(Value::Null);
-        let caller = match &self.authorizer {
-            None => Caller {
-                origin: Origin::Peer(caller),
-                claims,
-            },
+        let (caller, standing) = match &self.authorizer {
+            None => {
+                let caller = Caller {
+                    origin: Origin::Peer(caller),
+                    claims,
+                };
+                (caller, Standing::vouched())
+            }
             Some(authorizer) => {
                 let request = AuthRequest {
                     peer: caller,
@@ -354,8 +358,8 @@ impl BackEnd {
                     method: &header.method,
                     credential: header.cred.as_deref().map(|c| c.as_slice()),
                 };
-                match authorizer.authorize(request).await {
-                    Ok(caller) => caller,
+                match Standing::ask(authorizer, request, header.op).await {
+                    Ok(admitted) => admitted,
                     Err(denied) => {
                         let fault = Fault::new(FaultCode::Denied, denied.0);
                         return refuse(&mut send, fault, max).await;
@@ -363,7 +367,15 @@ impl BackEnd {
                 }
             }
         };
-        dispatch(service, caller, header, send, recv, max).await
+        let request = Request {
+            caller,
+            header,
+            send,
+            recv,
+            max,
+            standing,
+        };
+        dispatch(service, request).await
     }
 }
 

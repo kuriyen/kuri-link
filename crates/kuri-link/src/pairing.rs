@@ -23,6 +23,7 @@ use std::time::{Duration, Instant};
 
 use ciborium::Value;
 use serde::{Deserialize, Serialize};
+use tokio::sync::watch;
 
 use crate::addr::{NodeKey, PeerAddr, PeerId};
 use crate::gateway::GATEWAY_APP;
@@ -600,6 +601,10 @@ impl Authorizer for Pairing {
                 claims,
             })
         })
+    }
+
+    fn changes(&self) -> Vec<watch::Receiver<()>> {
+        self.peers.changes()
     }
 }
 

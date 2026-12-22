@@ -82,7 +82,9 @@ in-memory pipe ends the same three ways.
 code  0  dropped   the reader let go of its half; no reason given
       1  failed    what served the stream failed
       2  broken    the gateway lost the connection to the other end
-  3..15            Kuri Link's own, for later
+      3  denied    the caller may no longer have the stream
+      4  claims    what the caller claims has changed; it may open it again
+  5..15            Kuri Link's own, for later
   16..             the application's
 ```
 
@@ -119,13 +121,55 @@ the code is 2: a gateway that lost the back end cannot know.
   and cannot impersonate either side.
 - **Authorization.** `Authorizer::authorize` runs for every request, with the
   proven peer key, app, method, and an opaque credential. Per request, so a
-  revoked or expired credential stops working on the next call.
+  revoked or expired credential stops working on the next call; and again for
+  the requests under way whenever the authorizer tells of a change (see
+  [When access is taken back](#when-access-is-taken-back)).
 - **Holder-bound credentials need no extra challenge.** If a credential names
   the key it is issued to, the authorizer only checks that this key equals the
   connection's peer key. The handshake has already proven possession of that key.
 - **Defaults are closed.** The `DenyAll` authorizer is the default, and relays
   are off unless chosen. Relay operators see metadata (who, when, how much) but
   never content.
+
+### When access is taken back
+
+An `open` stream can run for days, so asking about it once, when it is opened,
+is not enough. A node asks its authorizer again about every request under way,
+each time the authorizer tells of a change (`Authorizer::changes`). A
+`PeerSet` tells of each device paired, unpaired or given another scope, and of
+each change of its household. On a node with pairing, a change of the paired
+devices counts even if an authorizer of the application's own does not tell of
+it. Whoever let the request in asks: a gateway for what it forwards, a node
+that serves devices itself for the rest, and a back end behind a gateway for
+its own authorizer, if it has one.
+
+- **A stream whose caller is refused by now is reset,** with code 3, on both
+  sides: the device's reads and writes fail, and so do those of the method
+  that serves it, also behind a gateway. What was sent and has not arrived is
+  dropped. The next request is refused, and says why.
+- **So is one whose caller's claims are others,** with code 4. The caller may
+  open it again, and the method then gets the claims as they are. A method
+  decides by the claims it is given at the start: it leaves out what is not
+  for a minor, say, for as long as the stream runs. To go on quietly would be
+  to go on by claims that no longer hold. Telling the method instead would
+  take a message that no back end knows yet, and those that do not know it
+  would go on. A stream that ends is what every back end and front end
+  handles already, and it is right whichever way the claims changed. It
+  happens rarely: a device never changes its role, so a gateway's claims
+  change only when the household says something else of its person, or it
+  becomes someone else's.
+- **A call has five seconds left to be answered,** and is refused after that.
+  A person who unpairs their own device does it with a call, which should not
+  fail for having worked; and one that waits for news must not bring them to
+  a device that was unpaired long ago. A call is a single answer to whoever
+  asked, so a change of claims leaves it alone. Its method runs to its end
+  either way.
+- **A request whose answer is what it was notices nothing.**
+
+This happens as soon as the change is made. After a change that ends nothing,
+a request is not asked about again for a tenth of a second, so when one change
+follows another, the second takes up to that long. Many changes with many
+streams open therefore cost ten questions a second for each stream at most.
 
 ## Pairing
 
@@ -164,9 +208,11 @@ What keeps it tight:
 - **A secret until used.** Whoever presents the ticket first gets in. Keep the
   TTL short (a minute or two), show the code only when asked, and withdraw it
   (`revoke`, `revoke_all`) when the code is dismissed.
-- **Unpairing is immediate.** Remove the key from the `PeerSet`. Authorization
-  runs per request, so the device is refused from its next request, even on a
-  connection already open.
+- **Unpairing is immediate.** Remove the key from the `PeerSet`. The device's
+  open streams end as soon as that is done, at most a tenth of a second later
+  if another change came just before, and every request it makes from then on
+  is refused, even on a connection already open (see
+  [When access is taken back](#when-access-is-taken-back)).
 - **It composes.** `NodeBuilder::pairing` guards the pairing door itself. The
   node's other applications admit the paired set, unless
   `NodeBuilder::authorizer` names an authorizer of its own, which may consult
@@ -353,14 +399,16 @@ with ALPN kuri-link/1/<app>    pairing and authorizer       and register their a
 - **Authorization happens at the gateway.** Its authorizer sees the phone's
   key proven by the handshake, the app, the method and the credential, as a
   back end's does today; by default it admits the paired phones. Unpairing a
-  phone there refuses it everywhere from its next request. The gateway is
+  phone there ends its open streams to every back end, and refuses it
+  everywhere from its next request. The gateway is
   the one place where access is decided: an authorizer added on top, such as
   one that checks grants, goes on the gateway, and the back ends do not check
   grants again.
 - **A back end trusts the gateway's word.** Its `Caller` is the phone, as the
   gateway vouches, with the gateway's claims, so a service sees which phone
   calls and needs no change. Its own authorizer may narrow further; by
-  default it admits what the gateway admitted. It takes requests only over
+  default it admits what the gateway admitted, for as long as the gateway
+  does. It takes requests only over
   its own connection to the gateway it paired with, whose key the handshake
   proved, and sees no proof of the phone's key: a gateway that is
   compromised can act as any phone towards every back end. That is the price

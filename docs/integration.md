@@ -329,6 +329,13 @@ reader that comes to the end has everything.
   pass on, waits for its caller to leave as well: `io.send.closed()`, in a
   `select!` with the news. Otherwise it goes on until there is something to
   write, long after the caller has gone.
+- **A stream lasts as long as its caller's right to it.** Once the device is
+  unpaired, or its person may no longer use the application, the stream ends
+  for both sides with the code `STREAM_DENIED`, and the next request says why.
+  When what the caller claims changes, such as whether its person is a minor,
+  it ends with `STREAM_CLAIMS_CHANGED`: the front end opens the method again,
+  which gets the claims as they are. A method that sends something in pieces
+  should therefore let its caller say where to go on.
 
 `Duplex::pipe` makes a stream in memory that ends the same ways, to test a
 method with.
@@ -370,8 +377,15 @@ println!("{ticket}");
   `NodeBuilder::authorizer` replaces that with your own `Authorizer`, which
   also sees the `credential` bytes a front end passes to `openApp`. Without
   either, the node refuses everyone.
-- **Unpairing** is `pairing.peers().remove(&id)`, and takes effect on the
-  device's next request, even on a connection already open.
+- **Unpairing** is `pairing.peers().remove(&id)`. At once, it ends the streams
+  the device has open and refuses whatever it asks for next, even on a
+  connection already open. Taking an application from it with `rescope` does
+  the same for that application, and removing its person from the household
+  for all of them (see [Streams](#streams)).
+- **An `Authorizer` of your own** is asked at each request, and again about
+  those under way when the paired devices change. If it goes by anything else
+  that changes, it says so in `Authorizer::changes`; otherwise a stream it
+  would refuse by now stays open.
 
 `examples/echo/src/bin/kuri-link-echo-server.rs` is a complete server: it
 takes the key, port, paired set and relays as arguments, waits for the router

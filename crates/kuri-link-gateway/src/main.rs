@@ -175,10 +175,10 @@
 //! `status` lists the apps that back ends registered and whether each is
 //! served now, then the paired phones, each with what it may use and whose
 //! it is, and back ends. `scope KEY` gives a phone already paired what
-//! `--app`, `--all-apps` or `--nothing` names in place of what it had, from its next
-//! request, and leaves what it is paired as: how setup widens or narrows a
-//! person's devices without their pairing again. A key not paired is
-//! refused, never paired by it. `ticket NAME` says where the ticket of that
+//! `--app`, `--all-apps` or `--nothing` names in place of what it had, at
+//! once, open streams included, and leaves what it is paired as: how setup
+//! widens or narrows a person's devices without their pairing again. A key
+//! not paired is refused, never paired by it. `ticket NAME` says where the ticket of that
 //! name stands, the name `pair` gives beside it and `Ticket::id` says:
 //! `live`; `redeeming`, while a device that presented it is being paired;
 //! `redeemed KEY` with the key it paired; or `gone` (expired,
@@ -186,8 +186,9 @@
 //! last started). `withdraw NAME` withdraws a ticket not yet redeemed. So a
 //! home's setup keeps a ticket's name, never the ticket, and learns which
 //! device it paired. `unpair KEY` removes a phone or a back end
-//! by the key `status` shows: a phone is refused from its next request, and
-//! a back end's registration ends at once and its apps are released.
+//! by the key `status` shows: a phone's open streams end at once and its next
+//! request is refused, and a back end's registration ends at once and its
+//! apps are released.
 
 use std::convert::Infallible;
 use std::io::IsTerminal;

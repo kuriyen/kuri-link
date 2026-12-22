@@ -57,6 +57,7 @@ mod relay_tls;
 mod reply_addr;
 mod rt;
 mod service;
+mod standing;
 mod stream;
 mod uplink;
 mod wire;
@@ -90,7 +91,8 @@ pub use peers::{
 };
 pub use service::{from_value, to_value, AppError, Methods, OpenHandler, Service};
 pub use stream::{
-    Duplex, RecvHalf, SendHalf, StreamError, STREAM_BROKEN, STREAM_DROPPED, STREAM_FAILED,
+    Duplex, RecvHalf, SendHalf, StreamError, STREAM_BROKEN, STREAM_CLAIMS_CHANGED, STREAM_DENIED,
+    STREAM_DROPPED, STREAM_FAILED,
 };
 pub use uplink::Registration;
 pub use wire::{Fault, FaultCode, WireError, DEFAULT_MAX_FRAME, WIRE_VERSION};

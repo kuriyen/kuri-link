@@ -29,7 +29,6 @@ published, so an app with a Flutter front end depends on a tag.
   Only the connection it registers on does now; the others wait 30 seconds,
   as any node's do. So a back end that also calls through its gateway needs
   one node, not a second one with the same key.
-
 - **A stream can end with an error.** One that broke off used to read as a
   clean end, so half a file looked like a whole one. `Duplex::reset(code)`
   ends a stream with an error on the other side; `SendHalf::reset` and
@@ -46,6 +45,20 @@ published, so an app with a Flutter front end depends on a tag.
   first, or return `Ok`. A `Service` of your own gets the same from
   `open_handler`. Peers from before this release see a failed read where they
   saw an end; see "How a stream ends" in the design document.
+- **A device's open streams end when it is unpaired.** They went on until one
+  side closed them, and only the next request was refused. The same holds when
+  its person is removed from the household, or an application is taken from it
+  (`PeerSet::rescope`, on the gateway `scope KEY`): both sides see
+  `STREAM_DENIED`, within a tenth of a second at most, and the next request
+  says why. When what the caller claims changes, as when a minor comes of age,
+  its streams end with `STREAM_CLAIMS_CHANGED`, and the front end opens them
+  again. A call under way has five seconds left to be answered. Whoever let
+  the request in does this, so behind a gateway it takes only a new gateway.
+- **An authorizer of your own can tell when to ask it again,** with
+  `Authorizer::changes`. Without it, it is asked once for each request, as
+  before; on a node with `pairing`, also when the paired devices change. The
+  claims it gives should say who the caller is and not, say, when it asked,
+  for a stream ends when they are others than at its start.
 - **Breaking:** `Duplex`'s halves are `Box<dyn SendHalf>` and
   `Box<dyn RecvHalf>`, which read, write and pass for what they were. Code
   that makes a `Duplex` of a reader and a writer of its own type implements

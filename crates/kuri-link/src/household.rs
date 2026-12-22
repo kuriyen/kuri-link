@@ -34,6 +34,7 @@ use std::str::FromStr;
 use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use ciborium::Value;
+use tokio::sync::watch;
 
 use crate::peers::{write_atomically, Person};
 
@@ -202,6 +203,8 @@ impl Given {
 #[derive(Clone, Default)]
 pub struct Household {
     inner: Arc<RwLock<State>>,
+    /// Tells of each change.
+    changes: Arc<watch::Sender<()>>,
 }
 
 #[derive(Default)]
@@ -235,6 +238,7 @@ impl Household {
         state.file = Some(path);
         Ok(Household {
             inner: Arc::new(RwLock::new(state)),
+            ..Household::default()
         })
     }
 
@@ -327,6 +331,7 @@ impl Household {
         let same = state.source == Some(given.number);
         if same {
             state.held = false;
+            self.changes.send_replace(());
             return Ok(false);
         }
         let old = (
@@ -342,6 +347,7 @@ impl Household {
             return Err(e);
         }
         state.held = false;
+        self.changes.send_replace(());
         Ok(true)
     }
 
@@ -363,7 +369,13 @@ impl Household {
             };
             return Err(e);
         }
+        self.changes.send_replace(());
         Ok(())
+    }
+
+    /// Sees each change to the copy.
+    pub(crate) fn watch(&self) -> watch::Receiver<()> {
+        self.changes.subscribe()
     }
 
     /// The household's claims for a device that is `person`'s, or no one's:

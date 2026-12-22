@@ -166,4 +166,17 @@ impl Machine {
     pub async fn freeze(&self, how_long: Duration) {
         self.run(async move { std::thread::sleep(how_long) }).await;
     }
+
+    /// Stops everything on this machine until what this returns is dropped.
+    pub async fn asleep(&self) -> std::sync::mpsc::Sender<()> {
+        let (wake, until) = std::sync::mpsc::channel();
+        let (sleeps, told) = oneshot::channel();
+        let work = Box::pin(async move {
+            let _ = sleeps.send(());
+            let _ = until.recv();
+        });
+        self.work.send(work).expect("the machine runs");
+        told.await.expect("the machine runs");
+        wake
+    }
 }

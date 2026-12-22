@@ -26,12 +26,13 @@ use serde::Deserialize;
 use tokio::sync::{oneshot, watch};
 
 use crate::addr::PeerId;
-use crate::hooks::{AuthRequest, Caller};
+use crate::hooks::AuthRequest;
 use crate::node::{refuse, AppHandler, Target};
 use crate::pairing::{Pairing, PAIR_APP};
 use crate::peers::{write_atomically, PeerSet};
+use crate::standing::Request;
 use crate::stream::STREAM_BROKEN;
-use crate::wire::{write_frame, Fault, FaultCode, Header, WireError, WIRE_VERSION};
+use crate::wire::{write_frame, Fault, FaultCode, WireError, WIRE_VERSION};
 
 /// The application a gateway serves for its back ends (ALPN
 /// `kuri-link/<v>/gateway`). A back end pairs there, redeeming a ticket from
@@ -363,7 +364,7 @@ impl Gateway {
     /// Finishes once `back_end` is no longer paired.
     async fn unpaired(&self, back_end: PeerId) {
         let peers = self.inner.back_ends.peers();
-        let mut changes = peers.changes();
+        let mut changes = peers.watch();
         while peers.contains(&back_end) {
             if changes.changed().await.is_err() {
                 std::future::pending::<()>().await;
@@ -379,17 +380,18 @@ impl Gateway {
         self.reaches(live).then(|| live.conn.clone())
     }
 
-    /// Forwards a request for `app`, which `caller` was authorized for, to
-    /// the application's back end, or answers that none serves it now.
-    pub(crate) async fn forward(
-        &self,
-        app: &str,
-        caller: Caller,
-        mut header: Header,
-        mut send: SendStream,
-        mut recv: RecvStream,
-        max: usize,
-    ) -> Result<(), WireError> {
+    /// Forwards an authorized request for `app` to the application's back
+    /// end, or answers that none serves it now. Ends it on both sides once its
+    /// caller may no longer have it.
+    pub(crate) async fn forward(&self, app: &str, request: Request) -> Result<(), WireError> {
+        let Request {
+            caller,
+            mut header,
+            mut send,
+            mut recv,
+            max,
+            mut standing,
+        } = request;
         let unavailable = || {
             Fault::new(
                 FaultCode::Unavailable,
@@ -400,7 +402,14 @@ impl Gateway {
             return refuse(&mut send, unavailable(), max).await;
         };
         let opened = match self.back_end(app) {
-            Some(conn) => conn.open_bi().await.ok(),
+            // May wait for as long as the back end has its hands full.
+            Some(conn) => tokio::select! {
+                biased;
+                lost = standing.lost() => {
+                    return lost.end(&mut send, &mut recv, false, max).await;
+                }
+                opened = conn.open_bi() => opened.ok(),
+            },
             None => None,
         };
         let Some((mut to_send, mut to_recv)) = opened else {
@@ -413,9 +422,20 @@ impl Gateway {
             let _ = to_send.reset(VarInt::from_u32(STREAM_BROKEN));
             return refuse(&mut send, unavailable(), max).await;
         }
-        let (up, down) =
-            tokio::join!(pipe(&mut recv, &mut to_send), pipe(&mut to_recv, &mut send),);
-        up.and(down)
+        let mut up = Pipe::new(&mut recv, &mut to_send);
+        let mut down = Pipe::new(&mut to_recv, &mut send);
+        let lost = tokio::select! {
+            // Before anything is copied, so that nothing sent after a change
+            // passes on the strength of what was before it.
+            biased;
+            lost = standing.lost() => lost,
+            (up, down) = async { tokio::join!(up.run(), down.run()) } => return up.and(down),
+        };
+        let answered = down.begun;
+        let code = VarInt::from_u32(lost.code());
+        let _ = to_send.reset(code);
+        let _ = to_recv.stop(code);
+        lost.end(&mut send, &mut recv, answered, max).await
     }
 }
 
@@ -506,23 +526,76 @@ fn app_names(args: Value) -> Result<Vec<String>, Fault> {
     Ok(apps.into_iter().collect())
 }
 
-/// Copies `from` into `to` until `from` ends, and ends `to` as it ended:
-/// cleanly, or reset with the same code. When the reader of `to` stops, stops
-/// `from` with its code. When either connection is lost, the end that is left
-/// hears [`STREAM_BROKEN`].
-async fn pipe(from: &mut RecvStream, to: &mut SendStream) -> Result<(), WireError> {
-    let cut = match copy(from, to).await {
-        Ok(()) => return to.finish().map_err(|e| WireError::Stream(e.to_string())),
-        Err(cut) => cut,
-    };
-    let code = match &cut {
-        Cut::Reset(code) | Cut::Stopped(code) => *code,
-        Cut::Lost(_) => VarInt::from_u32(STREAM_BROKEN),
-    };
-    // One of the two has ended already, and ignores this.
-    let _ = to.reset(code);
-    let _ = from.stop(code);
-    Err(WireError::Stream(cut.to_string()))
+/// One direction of a forwarded stream.
+struct Pipe<'a> {
+    from: &'a mut RecvStream,
+    to: &'a mut SendStream,
+    /// Some of it was passed on.
+    begun: bool,
+}
+
+impl<'a> Pipe<'a> {
+    fn new(from: &'a mut RecvStream, to: &'a mut SendStream) -> Pipe<'a> {
+        Pipe {
+            from,
+            to,
+            begun: false,
+        }
+    }
+
+    /// Copies `from` into `to` until `from` ends, and ends `to` as it ended:
+    /// cleanly, or reset with the same code. When the reader of `to` stops,
+    /// stops `from` with its code. When either connection is lost, the end that
+    /// is left hears [`STREAM_BROKEN`]. Finishes once everything has arrived.
+    async fn run(&mut self) -> Result<(), WireError> {
+        let cut = match self.copy().await {
+            Ok(()) => {
+                let finished = self.to.finish();
+                let _ = self.to.stopped().await;
+                return finished.map_err(|e| WireError::Stream(e.to_string()));
+            }
+            Err(cut) => cut,
+        };
+        let code = match &cut {
+            Cut::Reset(code) | Cut::Stopped(code) => *code,
+            Cut::Lost(_) => VarInt::from_u32(STREAM_BROKEN),
+        };
+        // One of the two has ended already, and ignores this.
+        let _ = self.to.reset(code);
+        let _ = self.from.stop(code);
+        Err(WireError::Stream(cut.to_string()))
+    }
+
+    async fn copy(&mut self) -> Result<(), Cut> {
+        // A reader that stops, or is gone, is noticed also while there is
+        // nothing to copy, which may be for long.
+        let mut stopped = std::pin::pin!(self.to.stopped());
+        let mut buf = vec![0; COPY_BUFFER];
+        loop {
+            let read = tokio::select! {
+                read = self.from.read(&mut buf) => read,
+                stopped = &mut stopped => {
+                    return Err(match stopped {
+                        Ok(Some(code)) => Cut::Stopped(code),
+                        Ok(None) => Cut::Lost("closed".into()),
+                        Err(e) => Cut::Lost(e.to_string()),
+                    });
+                }
+            };
+            let read = read.map_err(|e| match e {
+                ReadError::Reset(code) => Cut::Reset(code),
+                e => Cut::Lost(e.to_string()),
+            })?;
+            let Some(n) = read else {
+                return Ok(());
+            };
+            self.begun = true;
+            self.to.write_all(&buf[..n]).await.map_err(|e| match e {
+                WriteError::Stopped(code) => Cut::Stopped(code),
+                e => Cut::Lost(e.to_string()),
+            })?;
+        }
+    }
 }
 
 /// Why a stream was not copied to its end.
@@ -534,36 +607,6 @@ enum Cut {
     Stopped(VarInt),
     #[error("{0}")]
     Lost(String),
-}
-
-async fn copy(from: &mut RecvStream, to: &mut SendStream) -> Result<(), Cut> {
-    // A reader that stops, or is gone, is noticed also while there is nothing
-    // to copy, which may be for long.
-    let mut stopped = std::pin::pin!(to.stopped());
-    let mut buf = vec![0; COPY_BUFFER];
-    loop {
-        let read = tokio::select! {
-            read = from.read(&mut buf) => read,
-            stopped = &mut stopped => {
-                return Err(match stopped {
-                    Ok(Some(code)) => Cut::Stopped(code),
-                    Ok(None) => Cut::Lost("closed".into()),
-                    Err(e) => Cut::Lost(e.to_string()),
-                });
-            }
-        };
-        let read = read.map_err(|e| match e {
-            ReadError::Reset(code) => Cut::Reset(code),
-            e => Cut::Lost(e.to_string()),
-        })?;
-        let Some(n) = read else {
-            return Ok(());
-        };
-        to.write_all(&buf[..n]).await.map_err(|e| match e {
-            WriteError::Stopped(code) => Cut::Stopped(code),
-            e => Cut::Lost(e.to_string()),
-        })?;
-    }
 }
 
 /// Accepts a gateway's connections and hands each to its application's
@@ -639,7 +682,7 @@ async fn accept(
         crate::rt::spawn_blocking(move || gateway.release_unpaired())
     };
     let mut names = gateway.inner.names.subscribe();
-    let mut back_ends = gateway.inner.back_ends.peers().changes();
+    let mut back_ends = gateway.inner.back_ends.peers().watch();
     // A back end unpaired while the gateway was down.
     let _ = release().await;
     endpoint.set_alpns(alpns());
@@ -715,8 +758,8 @@ mod tests {
     use iroh::RelayMode;
 
     use super::*;
-    use crate::hooks::{Authorizer, Denied, Origin};
-    use crate::wire::{read_frame, Op, Reply, DEFAULT_MAX_FRAME};
+    use crate::hooks::{Authorizer, Caller, Denied, Origin};
+    use crate::wire::{read_frame, Header, Op, Reply, DEFAULT_MAX_FRAME};
     use crate::{BoxFuture, Methods, Node, NodeKey, PeerAddr, Registration, Relays};
 
     const APP: &str = "camera";

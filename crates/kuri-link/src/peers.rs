@@ -35,27 +35,18 @@ use crate::BoxFuture;
 /// `@service:NAME`; or, for an agent, `@PERSON @agent:NAME`.
 ///
 /// As an [`Authorizer`] it admits exactly its members, each to its scope,
-/// re-checked on every request: a peer removed while connected is refused
-/// from its next request.
-#[derive(Clone)]
+/// re-checked on every request and at each change of the set or its
+/// household: a peer removed while connected loses the streams it has open,
+/// and is refused from its next request.
+#[derive(Clone, Default)]
 pub struct PeerSet {
     inner: Arc<RwLock<Inner>>,
     /// The household whose claims each device's requests carry, if the set
     /// has one.
     household: Option<Household>,
-    /// Counts the changes, for code that must act as soon as a peer leaves,
-    /// such as a gateway whose back end is unpaired.
-    changes: Arc<watch::Sender<u64>>,
-}
-
-impl Default for PeerSet {
-    fn default() -> Self {
-        PeerSet {
-            inner: Arc::default(),
-            household: None,
-            changes: Arc::new(watch::Sender::new(0)),
-        }
-    }
+    /// Tells of each change, for what must act as soon as a peer leaves: the
+    /// streams it has open, and a gateway whose back end is unpaired.
+    changes: Arc<watch::Sender<()>>,
 }
 
 #[derive(Default)]
@@ -964,8 +955,8 @@ impl PeerSet {
         Ok(true)
     }
 
-    /// Stops admitting `peer`, at once. Returns `false` if it was not
-    /// admitted.
+    /// Stops admitting `peer`, at once: the streams it has open end too.
+    /// Returns `false` if it was not admitted.
     ///
     /// If the file cannot be written, the error is returned but the removal
     /// stands: unpairing never fails open. The file may still list `peer`, so
@@ -978,18 +969,21 @@ impl PeerSet {
             return Ok(false);
         }
         inner.holders.remove(peer);
+        let written = inner.persist();
+        // Only now, for whoever hears of it asks about its peer, and would
+        // wait for the file to be written while holding up everything else.
         self.changed();
-        inner.persist()?;
+        written?;
         Ok(true)
     }
 
     /// Sees each change to the set.
-    pub(crate) fn changes(&self) -> watch::Receiver<u64> {
+    pub(crate) fn watch(&self) -> watch::Receiver<()> {
         self.changes.subscribe()
     }
 
     fn changed(&self) {
-        self.changes.send_modify(|count| *count += 1);
+        self.changes.send_replace(());
     }
 
     fn read(&self) -> RwLockReadGuard<'_, Inner> {
@@ -1060,6 +1054,11 @@ impl Authorizer for PeerSet {
                 claims,
             })
         })
+    }
+
+    fn changes(&self) -> Vec<watch::Receiver<()>> {
+        let household = self.household.as_ref().map(Household::watch);
+        std::iter::once(self.watch()).chain(household).collect()
     }
 }
 
