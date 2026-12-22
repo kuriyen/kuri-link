@@ -73,12 +73,14 @@ tell a stream that is whole from one that was cut short:
 - **From the reading side**, with QUIC's STOP_SENDING and a code: the reader
   wants no more, and writes fail.
 
-A gateway passes each end on as it came, with the same code; in process, the
+A method that fails partway, or panics, resets what it was sending and stops
+what it was reading, so its caller never takes half a file for a whole one. A
+gateway passes each end on as it came, with the same code; in process, the
 in-memory pipe ends the same three ways.
 
 ```
 code  0  dropped   the reader let go of its half; no reason given
-      1  failed    what served the stream panicked
+      1  failed    what served the stream failed
       2  broken    the gateway lost the connection to the other end
   3..15            Kuri Link's own, for later
   16..             the application's
@@ -89,6 +91,8 @@ peer sees that much, since these are QUIC's own frames and no wire change:
 
 | | sees |
 |---|---|
+| a client from before the codes, of a method that fails | a failed read, where a back end of its own age ends cleanly |
+| a client, of a back end from before the codes that fails | a clean end, as before: that back end sends one |
 | either end, through a gateway from before the codes | an error with code 2 whatever the code was, and a reader's stop only once there is more to write to it |
 
 A reset can overtake what was sent before it, also the frame that accepted the

@@ -315,6 +315,9 @@ sender shuts it down (`send.shutdown()`, `finish()` in Dart), or with an error,
 which makes the other side's reads fail instead of coming to an end. So a
 reader that comes to the end has everything.
 
+- **A method that fails partway returns its error,** and `Methods::duplex`
+  ends the stream with one on the caller's side. A `Service` of your own gets
+  the same by making its handlers with `open_handler`.
 - **A side that gives up says so.** `io.reset(code)` ends both directions
   with an error; `send.reset(code)` and `recv.stop(code)` one of them. Dropping
   a stream ends it cleanly, which the other side takes for the whole. Codes

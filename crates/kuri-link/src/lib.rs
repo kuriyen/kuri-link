@@ -38,6 +38,7 @@
 
 mod addr;
 mod gateway;
+mod handler;
 mod hooks;
 mod household;
 mod ip;
@@ -67,6 +68,7 @@ pub use addr::{NodeKey, ParseError, PeerAddr, PeerId, RelayUrl};
 pub use ciborium::Value;
 
 pub use gateway::{Gateway, GatewayApp, GATEWAY_APP, REGISTER_METHOD};
+pub use handler::open_handler;
 
 pub use hooks::{
     load_or_create_key, Agent, Allowlist, AuthRequest, Authorizer, Caller, Denied, DenyAll, Origin,

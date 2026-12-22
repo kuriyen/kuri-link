@@ -23,7 +23,9 @@ pub enum AppError {
     Failed(String),
 }
 
-/// Runs an accepted `open` stream to completion.
+/// Runs an accepted `open` stream to completion. Make one with
+/// [`open_handler`](crate::open_handler), which tells the other end when the
+/// stream fails partway.
 pub type OpenHandler = Box<dyn FnOnce(Duplex) -> BoxFuture<'static, ()> + Send>;
 
 /// An application's back end.
@@ -135,7 +137,9 @@ impl Methods {
         })
     }
 
-    /// A method that takes over a raw byte stream once accepted.
+    /// A method that takes over a raw byte stream once accepted. When it
+    /// returns an error, or panics, the stream ends with an error for the
+    /// caller too: see [`open_handler`](crate::open_handler).
     pub fn duplex<F, Fut>(mut self, name: &str, f: F) -> Self
     where
         F: Fn(Caller, Value, Duplex) -> Fut + Send + Sync + 'static,
@@ -171,14 +175,12 @@ impl Service for Methods {
         let f = self.duplex.get(&method).cloned();
         Box::pin(async move {
             let f = f.ok_or_else(|| AppError::NoSuchMethod(method.clone()))?;
-            let run: OpenHandler = Box::new(move |duplex| {
-                Box::pin(async move {
-                    if let Err(e) = f(caller, args, duplex).await {
-                        tracing::debug!(%method, error = %e, "open stream ended with an error");
-                    }
-                })
-            });
-            Ok(run)
+            Ok(crate::handler::watched(
+                move |io| f(caller, args, io),
+                move |e: AppError| {
+                    tracing::debug!(%method, error = %e, "open stream ended with an error");
+                },
+            ))
         })
     }
 

@@ -39,6 +39,13 @@ published, so an app with a Flutter front end depends on a tag.
   unchanged. `SendHalf::closed` waits until the other side reads no more, for
   a method that has nothing to write just then. `Duplex::pipe`, a stream in
   memory that ends the same ways, is public now.
+- **A method that fails partway ends its stream with an error.** One served
+  with `Methods::duplex` that returns an error, or panics, used to end its
+  stream cleanly. The caller's reads now fail with `STREAM_FAILED`. A method
+  that returned an error after it had sent everything must shut `send` down
+  first, or return `Ok`. A `Service` of your own gets the same from
+  `open_handler`. Peers from before this release see a failed read where they
+  saw an end; see "How a stream ends" in the design document.
 - **Breaking:** `Duplex`'s halves are `Box<dyn SendHalf>` and
   `Box<dyn RecvHalf>`, which read, write and pass for what they were. Code
   that makes a `Duplex` of a reader and a writer of its own type implements

@@ -8,7 +8,7 @@ use std::io;
 use common::{device_of, node, soon, Home};
 use kuri_link::{
     Allowlist, AppError, Client, Duplex, Methods, RecvHalf, SendHalf, StreamError, Value,
-    STREAM_DROPPED,
+    STREAM_DROPPED, STREAM_FAILED,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::mpsc;
@@ -51,8 +51,13 @@ fn files(seen: mpsc::UnboundedSender<Seen<String>>) -> Methods {
                 .write_all(b"part")
                 .await
                 .map_err(|e| AppError::Failed(e.to_string()))?;
-            if let Value::Integer(code) = how {
-                io.reset(u32::try_from(code).unwrap());
+            match how {
+                Value::Integer(code) => io.reset(u32::try_from(code).unwrap()),
+                Value::Text(how) if how == "fail" => {
+                    return Err(AppError::Failed("the disk failed".into()));
+                }
+                Value::Text(how) if how == "panic" => panic!("the handler's own fault"),
+                _ => {}
             }
             Ok(())
         })
@@ -87,6 +92,10 @@ fn files(seen: mpsc::UnboundedSender<Seen<String>>) -> Methods {
         })
 }
 
+fn text(how: &str) -> Value {
+    Value::Text(how.into())
+}
+
 /// The assertions every transport must satisfy.
 async fn exercise(client: &Client, seen: &mut mpsc::UnboundedReceiver<Seen<String>>) {
     let open = |method: &'static str, args: Value| async move {
@@ -96,8 +105,12 @@ async fn exercise(client: &Client, seen: &mut mpsc::UnboundedReceiver<Seen<Strin
         let mut io = open("give", how).await;
         soon("reading", read(&mut io.recv)).await
     };
-    // A handler that sends everything, and one that gives up partway.
-    assert_eq!(gives(Value::Null).await, Ok("part".into()));
+    // A handler that succeeds, fails or panics, or ends the stream with a
+    // code of its own.
+    assert_eq!(gives(text("end")).await, Ok("part".into()));
+    let failed = Err(StreamError::Reset(STREAM_FAILED));
+    assert_eq!(gives(text("fail")).await, failed);
+    assert_eq!(gives(text("panic")).await, failed);
     assert_eq!(
         gives(Value::Integer(17.into())).await,
         Err(StreamError::Reset(17))

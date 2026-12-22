@@ -22,7 +22,8 @@ use crate::BoxFuture;
 /// codes meanings of its own takes them from 16 on.
 pub const STREAM_DROPPED: u32 = 0;
 
-/// The code a stream ends with when what was serving it failed, or panicked.
+/// The code a stream ends with when what was serving it failed, or panicked:
+/// see [`open_handler`](crate::open_handler).
 pub const STREAM_FAILED: u32 = 1;
 
 /// The code a gateway ends a stream with when it lost the connection to the
@@ -52,7 +53,8 @@ fn reason(code: u32) -> Option<&'static str> {
 ///
 /// Dropping `send` ends it cleanly too, unless a panic drops it. So a side
 /// that gives up partway has to say so with [`Duplex::reset`], or the other
-/// end takes what it got for the whole.
+/// end takes what it got for the whole. A method served with
+/// [`Methods::duplex`](crate::Methods::duplex) only has to return an error.
 pub struct Duplex {
     pub send: Box<dyn SendHalf>,
     pub recv: Box<dyn RecvHalf>,
