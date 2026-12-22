@@ -59,6 +59,13 @@ published, so an app with a Flutter front end depends on a tag.
   before; on a node with `pairing`, also when the paired devices change. The
   claims it gives should say who the caller is and not, say, when it asked,
   for a stream ends when they are others than at its start.
+- **Calls go through beside many long streams.** A connection carried 100
+  requests at once, streams and calls alike, and a back end has only one to its
+  gateway: once the devices of a home had 100 streams open with it, every call
+  waited. A node now counts streams apart from calls. It runs 100 at once on a
+  device's connection, and 1000 on a back end's connection to its gateway, or
+  as many as `NodeBuilder::max_streams` says; one more waits until another
+  ends. Behind a gateway it takes only a new back end.
 - **Breaking:** `Duplex`'s halves are `Box<dyn SendHalf>` and
   `Box<dyn RecvHalf>`, which read, write and pass for what they were. Code
   that makes a `Duplex` of a reader and a writer of its own type implements

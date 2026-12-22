@@ -328,7 +328,7 @@ reader that comes to the end has everything.
 - **A method that waits for something else than its stream,** such as news to
   pass on, waits for its caller to leave as well: `io.send.closed()`, in a
   `select!` with the news. Otherwise it goes on until there is something to
-  write, long after the caller has gone.
+  write, long after the caller has gone, and counts as open all that time.
 - **A stream lasts as long as its caller's right to it.** Once the device is
   unpaired, or its person may no longer use the application, the stream ends
   for both sides with the code `STREAM_DENIED`, and the next request says why.
@@ -336,6 +336,12 @@ reader that comes to the end has everything.
   it ends with `STREAM_CLAIMS_CHANGED`: the front end opens the method again,
   which gets the claims as they are. A method that sends something in pieces
   should therefore let its caller say where to go on.
+- **Many streams leave room for calls.** A node runs 100 of them at once on a
+  device's connection, and 1000 behind a gateway, where the devices share one.
+  One more waits until another ends, and calls go through meanwhile.
+  `NodeBuilder::max_streams` sets another number: more if every device follows
+  many things at once, fewer on a machine with little memory, since a stream
+  holds up to 1.25 MB of what its caller sent while the method does not read.
 
 `Duplex::pipe` makes a stream in memory that ends the same ways, to test a
 method with.

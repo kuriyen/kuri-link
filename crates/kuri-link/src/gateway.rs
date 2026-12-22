@@ -391,6 +391,7 @@ impl Gateway {
             mut recv,
             max,
             mut standing,
+            place: _place,
         } = request;
         let unavailable = || {
             Fault::new(

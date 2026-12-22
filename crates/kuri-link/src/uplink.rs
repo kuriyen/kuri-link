@@ -17,6 +17,7 @@ use crate::addr::{AddrWire, PeerAddr, PeerId};
 use crate::gateway::{GATEWAY_APP, REGISTER_METHOD};
 use crate::hooks::{AuthRequest, Authorizer, Caller, Origin};
 use crate::node::{dial, dispatch, fault_of, read_header, refuse, RESERVED_PREFIX};
+use crate::places::{stream_limit, Places};
 use crate::service::{AppError, Service};
 use crate::standing::{Request, Standing};
 use crate::wire::{read_frame, write_frame, Fault, FaultCode, Header, Op, Reply, WireError};
@@ -55,14 +56,16 @@ const IDLE_TIMEOUT: Duration = Duration::from_secs(4);
 /// far more often than iroh's 5 seconds, which suit a phone's battery.
 const KEEP_ALIVE: Duration = Duration::from_secs(1);
 
-/// The transport settings of a back end's connection to its gateway.
-fn transport() -> QuicTransportConfig {
+/// The transport settings of a back end's connection to its gateway, which
+/// runs `max_streams` streams at once.
+fn transport(max_streams: u32) -> QuicTransportConfig {
     let idle = IDLE_TIMEOUT
         .try_into()
         .expect("a few seconds fit an idle timeout");
     QuicTransportConfig::builder()
         .max_idle_timeout(Some(idle))
         .keep_alive_interval(KEEP_ALIVE)
+        .max_concurrent_bidi_streams(stream_limit(max_streams))
         .build()
 }
 
@@ -99,6 +102,7 @@ impl Uplink {
         apps: Vec<(String, Arc<dyn Service>)>,
         authorizer: Option<Arc<dyn Authorizer>>,
         max_frame: usize,
+        max_streams: u32,
     ) -> Uplink {
         let (gateway_tx, gateway) = watch::channel(gateway);
         let (registration_tx, registration) = watch::channel(Registration::Connecting);
@@ -107,6 +111,7 @@ impl Uplink {
             apps: apps.into_iter().collect(),
             authorizer,
             max_frame,
+            max_streams,
         });
         let task = n0_future::task::spawn(run(
             endpoint,
@@ -158,6 +163,7 @@ struct BackEnd {
     apps: HashMap<String, Arc<dyn Service>>,
     authorizer: Option<Arc<dyn Authorizer>>,
     max_frame: usize,
+    max_streams: u32,
 }
 
 /// Dials the gateway, registers, and serves what it forwards, again and
@@ -169,7 +175,7 @@ async fn run(
     registration: watch::Sender<Registration>,
     retry: Arc<Notify>,
 ) {
-    let transport = ConnectOptions::new().with_transport_config(transport());
+    let transport = ConnectOptions::new().with_transport_config(transport(back_end.max_streams));
     let mut wait = FIRST_WAIT;
     // This device's own addresses, which change as its network goes and
     // comes back.
@@ -278,11 +284,12 @@ impl BackEnd {
                 }
             }
         };
+        let places = Arc::new(Places::new(self.max_streams));
         let requests = async {
             while let Ok((send, recv)) = conn.accept_bi().await {
-                let this = self.clone();
+                let (this, places) = (self.clone(), places.clone());
                 n0_future::task::spawn(async move {
-                    if let Err(e) = this.serve_forwarded(send, recv).await {
+                    if let Err(e) = this.serve_forwarded(&places, send, recv).await {
                         tracing::debug!(error = %e, "a forwarded request failed");
                     }
                 });
@@ -312,6 +319,7 @@ impl BackEnd {
     /// Answers one request the gateway forwarded.
     async fn serve_forwarded(
         self: Arc<Self>,
+        places: &Places,
         mut send: SendStream,
         mut recv: RecvStream,
     ) -> Result<(), WireError> {
@@ -367,14 +375,18 @@ impl BackEnd {
                 }
             }
         };
-        let request = Request {
+        let mut request = Request {
             caller,
             header,
             send,
             recv,
             max,
             standing,
+            place: None,
         };
+        if !request.placed(places).await? {
+            return Ok(());
+        }
         dispatch(service, request).await
     }
 }

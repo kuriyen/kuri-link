@@ -46,6 +46,7 @@ mod local;
 mod node;
 mod pairing;
 mod peers;
+mod places;
 #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
 mod portmap;
 #[cfg(all(target_family = "wasm", target_os = "unknown"))]

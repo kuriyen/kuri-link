@@ -30,6 +30,7 @@ use crate::addr::{AddrWire, NodeKey, PeerAddr, PeerId, RelayUrl};
 use crate::gateway::{Acceptor, Gateway, GATEWAY_APP};
 use crate::hooks::{AuthRequest, Authorizer, Caller, DenyAll, Origin, Waker};
 use crate::pairing::{Pairing, PAIR_APP};
+use crate::places::{Places, PER_DEVICE, PER_GATEWAY};
 use crate::portmap::{is_global, is_public, PortMapper};
 use crate::service::{from_value, to_value, AppError, Service};
 use crate::standing::{AskedOnce, Request, Standing, WithPaired};
@@ -179,6 +180,7 @@ pub struct NodeBuilder {
     gateway: Option<Gateway>,
     behind: Option<PeerAddr>,
     max_frame: usize,
+    max_streams: Option<u32>,
 }
 
 impl Default for NodeBuilder {
@@ -199,6 +201,7 @@ impl Default for NodeBuilder {
             gateway: None,
             behind: None,
             max_frame: DEFAULT_MAX_FRAME,
+            max_streams: None,
         }
     }
 }
@@ -361,6 +364,21 @@ impl NodeBuilder {
         self
     }
 
+    /// How many `open` streams this node runs at once on each connection made
+    /// to it, and at least one. One more is not answered until another ends.
+    /// Calls have room of their own beside them, so a call goes through
+    /// however many streams are open.
+    ///
+    /// Without it, a device's connection runs 100, and a back end's connection
+    /// to its gateway 1000, since the streams of every device share it. The
+    /// streams of a device that comes through a gateway count at both: a
+    /// device never has more than the gateway lets it, 100 with each
+    /// application, whatever the back end says.
+    pub fn max_streams(mut self, most: u32) -> Self {
+        self.max_streams = Some(most);
+        self
+    }
+
     pub async fn bind(self) -> Result<Node, Error> {
         if self.behind.is_some() && (self.gateway.is_some() || self.pairing.is_some()) {
             return Err(Error::Bind(
@@ -380,6 +398,7 @@ impl NodeBuilder {
             (None, None) => Arc::new(DenyAll),
         };
         let max_frame = self.max_frame;
+        let max_streams = self.max_streams.unwrap_or(PER_DEVICE);
         for (app, service) in &self.apps {
             if let Some(name) = service
                 .method_names()
@@ -579,6 +598,7 @@ impl NodeBuilder {
                     authorizer,
                     own: own.clone(),
                     max_frame,
+                    max_streams,
                 })
                 .collect();
             match self.gateway {
@@ -590,6 +610,7 @@ impl NodeBuilder {
                         authorizer,
                         own,
                         max_frame,
+                        max_streams,
                     };
                     acceptor = Some(Acceptor::spawn(
                         endpoint.clone(),
@@ -614,6 +635,7 @@ impl NodeBuilder {
                 uplink_apps,
                 own_authorizer,
                 max_frame,
+                self.max_streams.unwrap_or(PER_GATEWAY),
             )
         });
 
@@ -1528,6 +1550,7 @@ pub(crate) struct AppHandler {
     /// This node's address, for [`ADDR_METHOD`].
     pub(crate) own: watch::Receiver<PeerAddr>,
     pub(crate) max_frame: usize,
+    pub(crate) max_streams: u32,
 }
 
 /// What answers an application's requests.
@@ -1591,11 +1614,12 @@ impl std::fmt::Debug for AppHandler {
 impl ProtocolHandler for AppHandler {
     async fn accept(&self, conn: Connection) -> Result<(), AcceptError> {
         let peer = PeerId::from_iroh(conn.remote_id());
+        let places = Arc::new(Places::new(self.max_streams));
         while let Ok((send, recv)) = conn.accept_bi().await {
             let this = self.clone();
-            let conn = conn.clone();
+            let (conn, places) = (conn.clone(), places.clone());
             n0_future::task::spawn(async move {
-                if let Err(e) = this.serve_stream(peer, &conn, send, recv).await {
+                if let Err(e) = this.serve_stream(peer, &conn, &places, send, recv).await {
                     tracing::debug!(app = %this.app, peer = %peer.fmt_short(), error = %e, "request failed");
                 }
             });
@@ -1609,6 +1633,7 @@ impl AppHandler {
         &self,
         peer: PeerId,
         conn: &Connection,
+        places: &Places,
         mut send: iroh::endpoint::SendStream,
         mut recv: iroh::endpoint::RecvStream,
     ) -> Result<(), WireError> {
@@ -1642,14 +1667,19 @@ impl AppHandler {
             return refuse(&mut send, fault, max).await;
         }
 
-        let request = Request {
+        places.let_in(conn);
+        let mut request = Request {
             caller,
             header,
             send,
             recv,
             max,
             standing,
+            place: None,
         };
+        if !request.placed(places).await? {
+            return Ok(());
+        }
         match &self.target {
             Target::Service(service) | Target::Door(service, _) => {
                 dispatch(service.clone(), request).await
@@ -1698,6 +1728,7 @@ pub(crate) async fn dispatch(service: Arc<dyn Service>, request: Request) -> Res
         mut recv,
         max,
         mut standing,
+        place: _place,
     } = request;
     match header.op {
         Op::Call => {

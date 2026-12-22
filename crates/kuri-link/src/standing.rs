@@ -14,6 +14,7 @@ use crate::hooks::{AuthRequest, Authorizer, Caller, Denied};
 use crate::node::refuse;
 use crate::pairing::Pairing;
 use crate::peers::PeerSet;
+use crate::places::{Place, Places};
 use crate::stream::{STREAM_CLAIMS_CHANGED, STREAM_DENIED};
 use crate::wire::{Fault, FaultCode, Header, Op, WireError};
 use crate::BoxFuture;
@@ -37,6 +38,31 @@ pub(crate) struct Request {
     /// The largest frame to send.
     pub(crate) max: usize,
     pub(crate) standing: Standing,
+    /// An `open` stream's among those its connection runs at once.
+    pub(crate) place: Option<Place>,
+}
+
+impl Request {
+    /// Waits until the request may run: an `open` stream takes one of
+    /// `places`, and a call needs none. Returns `false` if it is over before
+    /// that, because its caller left, or may no longer have it.
+    pub(crate) async fn placed(&mut self, places: &Places) -> Result<bool, WireError> {
+        if self.header.op == Op::Call {
+            return Ok(true);
+        }
+        let lost = tokio::select! {
+            biased;
+            lost = self.standing.lost() => lost,
+            place = places.take() => {
+                self.place = Some(place);
+                return Ok(true);
+            }
+            _ = self.send.stopped() => return Ok(false),
+        };
+        lost.end(&mut self.send, &mut self.recv, false, self.max)
+            .await?;
+        Ok(false)
+    }
 }
 
 /// Asks again about a request that was let in, whenever the answer may have

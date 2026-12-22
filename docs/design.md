@@ -102,6 +102,26 @@ stream. A client that asked for a stream and is told only that it was reset
 takes it for one that was accepted and failed, as it does in process, unless
 the code is 2: a gateway that lost the back end cannot know.
 
+### How many streams at once
+
+QUIC limits how many streams a connection carries at once, and the next one
+waits until another ends. A call is a stream that ends soon, but an `open`
+stream may last for days, and enough of those would keep every call waiting. A
+back end has one connection to its gateway for all of a home's devices, so
+there a few from each device are enough.
+
+A node therefore counts the `open` streams it runs on each connection, and does
+not answer one too many until another ends. It tells QUIC to let through three
+times as many: those that run, as many that wait, and as many calls beside
+them, 100 at least. Nothing is refused, for a front end would have to try again
+without knowing when, and the log says once when streams begin to wait.
+
+The number is `NodeBuilder::max_streams`. Without it, it is 100 on a device's
+connection, and 1000 on a back end's connection to its gateway, where many
+devices meet. The number is what bounds a node's memory: a stream costs little
+by itself, but holds up to 1.25 MB of what its caller sent while its method
+does not read.
+
 ### Why CBOR maps with named keys
 
 - **Evolution.** Unknown keys are ignored and missing optional keys default, so
@@ -524,6 +544,7 @@ does not find the gateway until its address is given again.
 | `Waker` | none | wake a sleeping back end before one retry |
 | `gateway` | off | be the home's gateway: pair phones once, forward to the back ends behind it |
 | `behind_gateway` | off | serve through a gateway: dial out to it and listen for nothing |
+| `max_streams` | 100 for a device, 1000 from the gateway | how many `open` streams one connection runs at once; calls have room beside them |
 
 ## Not yet
 
