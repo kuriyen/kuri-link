@@ -427,7 +427,9 @@ pub enum PairedAs {
     /// none of what a [`Household`] says of that person, so a back end that
     /// knows nothing of agents takes it for no one. It is refused whenever
     /// the person's own devices are: while the household is held, and once
-    /// the person was removed.
+    /// the person was removed. It is refused as well while the household
+    /// does not hold the person: a device then claims that it is in no
+    /// household, which an agent has no claim to say.
     Agent {
         /// The agent's name, which follows [`Person`]'s rule.
         name: Person,
@@ -455,13 +457,22 @@ impl PairedAs {
         }
     }
 
-    /// The person, for a device that is someone's or an agent that acts for
-    /// them: whose removal ends it.
+    /// The person, for a device that is someone's. `None` for an agent,
+    /// which is not whom it acts for: match on [`PairedAs::Agent`] to ask
+    /// that.
     pub fn person(&self) -> Option<&Person> {
         match self {
             PairedAs::Device { person, .. } => person.as_ref(),
-            PairedAs::Service(_) => None,
+            PairedAs::Service(_) | PairedAs::Agent { .. } => None,
+        }
+    }
+
+    /// Whose removal from the household ends the pairing: a device's person,
+    /// and whom an agent acts for.
+    pub(crate) fn ends_with(&self) -> Option<&Person> {
+        match self {
             PairedAs::Agent { acts_for, .. } => Some(acts_for),
+            PairedAs::Device { .. } | PairedAs::Service(_) => self.person(),
         }
     }
 
@@ -652,7 +663,9 @@ impl PeerSet {
     /// does not hold. While the household is held, as after a start until
     /// setup gives it again, no device is admitted at all; a service is. A
     /// device of a person the household says was removed is refused, though
-    /// it is still paired.
+    /// it is still paired. An agent is served as the devices of the person it
+    /// acts for are, with none of these claims, and only while the household
+    /// holds that person.
     ///
     /// Clones made before share the peers and not the household, so attach
     /// it before handing the set to a [`Pairing`](crate::Pairing).
@@ -675,8 +688,8 @@ impl PeerSet {
         self.read().peers.get(peer).cloned()
     }
 
-    /// Whose `peer` is, if it is admitted and belongs to someone, or whom it
-    /// acts for, if it is an agent.
+    /// Whose `peer` is, if it is admitted and is someone's device. `None`
+    /// for an agent; [`PeerSet::paired_as`] says whom it acts for.
     pub fn person(&self, peer: &PeerId) -> Option<Person> {
         self.paired_as(peer)
             .and_then(|paired| paired.person().cloned())
@@ -693,19 +706,19 @@ impl PeerSet {
     }
 
     /// Whether `peer` is paired, and not the device or the agent of a person
-    /// the household says was removed, which nothing serves though it is still
-    /// paired. Read at once, so an unpairing meanwhile admits no one.
+    /// the household says was removed, nor the agent of one it does not hold,
+    /// which nothing serves though it is still paired. Read at once, so an
+    /// unpairing meanwhile admits no one.
     pub(crate) fn stands(&self, peer: &PeerId) -> bool {
         self.stands_in(&self.read(), peer)
     }
 
     fn stands_in(&self, inner: &Inner, peer: &PeerId) -> bool {
-        let person = inner.holders.get(peer).and_then(PairedAs::person);
-        let removed = match (&self.household, person) {
-            (Some(household), Some(person)) => household.removed(person),
+        let gone = match (&self.household, inner.holders.get(peer)) {
+            (Some(household), Some(paired)) => gone(household, paired).is_some(),
             _ => false,
         };
-        inner.peers.contains_key(peer) && !removed
+        inner.peers.contains_key(peer) && !gone
     }
 
     /// Whether `peer` is admitted, to `method` of `app`, as the authorizer
@@ -916,7 +929,7 @@ impl PeerSet {
         new_holder
             .check()
             .map_err(|e| invalid_input(e.to_string()))?;
-        if let (Some(household), Some(person)) = (&self.household, new_holder.person()) {
+        if let (Some(household), Some(person)) = (&self.household, new_holder.ends_with()) {
             if let Some(why) = refuses(household, person) {
                 return Err(io::Error::new(io::ErrorKind::PermissionDenied, why));
             }
@@ -1020,8 +1033,7 @@ impl Authorizer for PeerSet {
             let mut claims = paired.claims();
             let outsider = matches!(paired, PairedAs::Service(_));
             if let (Some(household), false) = (&self.household, outsider) {
-                let person = paired.person();
-                let Some(said) = household.claims(person) else {
+                let Some(said) = household.claims(paired.person()) else {
                     return Err(Denied(
                         "the gateway serves no device until setup has brought its household \
                          up to date"
@@ -1030,8 +1042,8 @@ impl Authorizer for PeerSet {
                 };
                 // Asked after the claims were read: a removal between the two
                 // refuses, and none is ever taken back.
-                if let Some(person) = person.filter(|p| household.removed(p)) {
-                    return Err(Denied(format!("{person} was removed from the household")));
+                if let Some(why) = gone(household, &paired) {
+                    return Err(Denied(why));
                 }
                 // An agent is no one in the household: what its person may
                 // do there is theirs to do.
@@ -1049,6 +1061,20 @@ impl Authorizer for PeerSet {
             })
         })
     }
+}
+
+/// Why nothing serves a key paired as `paired`, if its person has left the
+/// household. One the household does not hold, and does not say was removed,
+/// is still served as a device, which claims that it is in no household; an
+/// agent cannot say so of whom it acts for, and is refused.
+fn gone(household: &Household, paired: &PairedAs) -> Option<String> {
+    let person = paired.ends_with()?;
+    if household.removed(person) {
+        return Some(format!("{person} was removed from the household"));
+    }
+    let agent = matches!(paired, PairedAs::Agent { .. });
+    (agent && household.member(person).is_none())
+        .then(|| format!("{person} is not in the household, so nothing acts for them"))
 }
 
 fn invalid_input(why: String) -> io::Error {
@@ -2172,6 +2198,10 @@ mod tests {
         assert_eq!(caller.agent(), Some(crate::Agent { name, acts_for }));
         let as_others = (caller.person(), caller.role(), caller.service());
         assert_eq!(as_others, (None, None, None));
+        assert_eq!(
+            (set.person(&key), agent("tinker", "ana").person()),
+            (None, None)
+        );
 
         // What it is paired as never changes.
         for other in [
@@ -2209,7 +2239,16 @@ mod tests {
         let set = PeerSet::open(&path).unwrap().with_household(held.clone());
         assert!(ask_for(&set, key, "pub-build").is_err(), "held");
         assert!(!set.allows(&key, "pub-build", "make"));
-        held.set(Given::from_words(2, ["ana=removed"]).unwrap())
+        // A copy that leaves ana out, and does not say she was removed.
+        held.set(Given::from_words(2, ["bo=owner"]).unwrap())
+            .unwrap();
+        let e = ask_for(&set, key, "pub-build").unwrap_err();
+        assert!(e.0.contains("not in the household"), "{e}");
+        assert!(!set.allows(&key, "pub-build", "make") && !set.relays(&key, None));
+        held.set(Given::from_words(3, ["ana=minor"]).unwrap())
+            .unwrap();
+        assert_eq!(ask_for(&set, key, "pub-build").unwrap().claims, claims);
+        held.set(Given::from_words(4, ["ana=removed"]).unwrap())
             .unwrap();
         let e = ask_for(&set, key, "pub-build").unwrap_err();
         assert!(e.0.contains("removed"), "{e}");

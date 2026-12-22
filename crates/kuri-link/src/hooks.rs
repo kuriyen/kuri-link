@@ -166,6 +166,7 @@ impl Caller {
 
 /// An agent as it calls ([`Caller::agent`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Agent {
     /// Its name.
     pub name: Person,

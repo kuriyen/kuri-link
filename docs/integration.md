@@ -569,9 +569,10 @@ with `caller.agent()`. It claims no `person`, and nothing of what the
 household says of WHO, such as that they are an owner, so a back end that
 knows nothing of agents takes it for no one. Whom it acts for is said by its
 pairing and never by a request's arguments. It is refused whenever WHO's
-devices are: while the household is held, and once WHO was removed. In a
-peers file it is the words `@WHO @agent:NAME`, which a gateway from before
-agents refuses to read.
+devices are: while the household is held, and once WHO was removed. It is
+refused too while the household does not hold WHO. `PeerSet::person` and
+`PairedAs::person` answer `None` for it. In a peers file it is the words
+`@WHO @agent:NAME`, which a gateway from before agents refuses to read.
 
 **A gateway can say who each person is in the home.** Attach a `Household`
 to the `PeerSet` with `with_household` before cloning it into a `Pairing`,

@@ -29,9 +29,11 @@ published, so an app with a Flutter front end depends on a tag.
   `PairedAs::Agent { name, acts_for }`, on the gateway `pair agent NAME
   --person WHO --app ...`. Its requests claim `{"agent": NAME, "for": WHO,
   "role": "agent"}`, read with `Caller::agent`; never a person, nor what the
-  household says of WHO. It is refused whenever WHO's devices are. A peers
-  file that holds one is refused by an older gateway: unpair the agents
-  before going back to it.
+  household says of WHO. It is refused whenever WHO's devices are, and while
+  the household does not hold WHO. `PairedAs::person` and `PeerSet::person`
+  answer `None` for it: it is not the person it acts for. A peers file that
+  holds one is refused by an older gateway: unpair the agents before going
+  back to it.
 - **Breaking:** `PairedAs` has a new variant and is now `non_exhaustive`, so
   a `match` on it needs an arm for what comes later.
 - **A held device can be given another scope.** After a start, a gateway

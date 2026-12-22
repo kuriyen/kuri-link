@@ -430,6 +430,87 @@ async fn a_phone_paired_with_person_is_theirs_to_the_back_end() {
     back_end.shutdown().await;
 }
 
+/// An agent paired with `pair agent` says to the back end what it is and whom
+/// it acts for, and is refused once the household no longer holds them.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_agent_paired_by_command_reaches_the_back_end_as_one() {
+    let dir = Scratch::new();
+    let (_gateway, _) = start(&dir.0);
+    let agent = [
+        "pair", "agent", "tinker", "--person", "ana", "--app", "echo",
+    ];
+
+    let e = command(&dir.0, &["--help"]).unwrap_or_else(|e| e);
+    assert!(e.contains("pair agent NAME --person WHO"), "{e}");
+    let e = command(&dir.0, &agent).unwrap_err();
+    assert!(e.contains("not in the household"), "{e}");
+    assert!(command(&dir.0, &["pair", "agent", "tinker", "--app", "echo"]).is_err());
+    command(&dir.0, &["household", "set", "1", "ana=owner"]).unwrap();
+
+    let back_end_ticket = ticket(&dir.0, "back-end");
+    let back_end = Node::builder()
+        .relays(Relays::None)
+        .serve(
+            "echo",
+            Methods::new().typed("agent", |caller, (): ()| async move {
+                Ok((
+                    caller.person().map(|p| p.to_string()),
+                    caller
+                        .agent()
+                        .map(|a| (a.name.to_string(), a.acts_for.to_string())),
+                ))
+            }),
+        )
+        .behind_gateway(back_end_ticket.addr.clone())
+        .bind()
+        .await
+        .unwrap();
+    back_end
+        .pair_gateway(&back_end_ticket)
+        .await
+        .expect("pairs");
+    let mut registration = back_end.registration().unwrap();
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        registration.wait_for(|r| *r == Registration::Registered),
+    )
+    .await
+    .expect("registers in time")
+    .unwrap();
+
+    // What it says of the ticket names whom the ticket is for.
+    let out = Command::new(PROGRAM)
+        .arg("--dir")
+        .arg(&dir.0)
+        .args(agent)
+        .output()
+        .unwrap();
+    let said = String::from_utf8(out.stderr).unwrap();
+    assert!(said.contains("pairs one agent with the gateway"), "{said}");
+    let its: Ticket = String::from_utf8(out.stdout)
+        .unwrap()
+        .trim()
+        .parse()
+        .expect("the ticket reads");
+
+    let tinker = Node::builder().relays(Relays::None).bind().await.unwrap();
+    let gateway_addr = tinker.pair(&its).await.expect("the agent pairs");
+    let echo = tinker.connect(gateway_addr, "echo").await.unwrap();
+    type Said = (Option<String>, Option<(String, String)>);
+    let said: Said = echo.call_typed("agent", &()).await.unwrap();
+    assert_eq!(said, (None, Some(("tinker".into(), "ana".into()))));
+    let status = command(&dir.0, &["status"]).unwrap();
+    let line = format!("{} ana's agent tinker, may use only echo", tinker.id());
+    assert!(status.contains(&line), "{status}");
+
+    // A household that leaves her out, and does not say she was removed.
+    command(&dir.0, &["household", "set", "2", "bo=owner"]).unwrap();
+    assert!(echo.call_typed::<_, Said>("agent", &()).await.is_err());
+
+    tinker.shutdown().await;
+    back_end.shutdown().await;
+}
+
 /// A phone paired with `--role` says its role to the back end, a service's
 /// client paired with `pair service` says the service, and each stays what
 /// it was paired as across a restart.

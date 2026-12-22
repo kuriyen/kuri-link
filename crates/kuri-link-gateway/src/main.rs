@@ -7,6 +7,7 @@
 //!                   [--serve-relay ADDR]
 //! kuri-link-gateway [--dir DIR] pair phone|browser (--app APP[/METHOD]]... | --all-apps | --nothing) [--person NAME [--adult | --owner]] [--role ROLE] [--origin ORIGIN]
 //! kuri-link-gateway [--dir DIR] pair service NAME (--app APP[/METHOD]]... | --all-apps | --nothing)
+//! kuri-link-gateway [--dir DIR] pair agent NAME --person WHO (--app APP[/METHOD]]... | --all-apps | --nothing)
 //! kuri-link-gateway [--dir DIR] pair back-end
 //! kuri-link-gateway [--dir DIR] household [set NUMBER WORD...]
 //! kuri-link-gateway [--dir DIR] status
@@ -140,8 +141,8 @@
 //! language model drives. Its requests claim `{"agent": NAME, "for": WHO,
 //! "role": "agent"}` and never a person, so a back end that knows nothing of
 //! agents takes it for no one; and none of what the household says of WHO.
-//! It is served only while WHO's devices would be. WHO must be in the
-//! household already. It takes `--app`, `--all-apps` or `--nothing` as a
+//! It is served only while WHO's devices would be, and while the household
+//! holds WHO, who must be in it already. It takes `--app`, `--all-apps` or `--nothing` as a
 //! phone does, and no `--role`. A key paired as an agent stays that agent,
 //! for that person. In the phones file it is the words `@WHO @agent:NAME`,
 //! and it is listed among the phones.
@@ -236,7 +237,9 @@ const USAGE: &str = "usage: kuri-link-gateway [--dir DIR] [--port PORT] [--bind 
                      kuri-link-gateway [--dir DIR] pair phone|browser \
                      (--app APP[/METHOD]... | --all-apps | --nothing) [--person NAME [--adult | --owner]] \
                      [--role ROLE] [--origin ORIGIN] | \
-                     pair service NAME (--app APP[/METHOD]... | --all-apps | --nothing) | pair back-end | \
+                     pair service NAME (--app APP[/METHOD]... | --all-apps | --nothing) | \
+                     pair agent NAME --person WHO (--app APP[/METHOD]... | --all-apps | --nothing) | \
+                     pair back-end | \
                      household [set NUMBER WORD...] | status | \
                      scope KEY (--app APP[/METHOD]... | --all-apps | --nothing) | ticket NAME | \
                      withdraw NAME | unpair KEY";
@@ -449,6 +452,7 @@ async fn run() -> Result<(), String> {
                     "phone" => "phone",
                     "browser" => "browser",
                     "service" => "service's client",
+                    "agent" => "agent",
                     _ => "back end",
                 },
                 TICKET_TTL.as_secs() / 60,
@@ -802,7 +806,12 @@ impl Home {
                     format!("{name:?} is not an agent's name: 1 to 64 bytes of a-z, 0-9 and -")
                 })?;
                 let (scope, paired) = agent_of(name, rest)?;
-                let person = paired.person().expect("an agent acts for someone");
+                let PairedAs::Agent {
+                    acts_for: person, ..
+                } = &paired
+                else {
+                    unreachable!("agent_of makes an agent");
+                };
                 if let Some(why) = self.household().refuses(person) {
                     return Err(why);
                 }

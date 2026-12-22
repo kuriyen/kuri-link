@@ -352,11 +352,11 @@ impl Pairing {
     }
 
     /// As [`Pairing::issue_scoped`], for a device paired as `paired`: a
-    /// device with a role, perhaps a person's, or a service's client. A
-    /// device already paired redeems it only if it is already paired as the
-    /// same service or with the same role (see [`PeerSet::insert_as`]); the
-    /// ticket is spent either way. A `paired` that [`PairedAs::check`]
-    /// refuses pairs nothing.
+    /// device with a role, perhaps a person's, a service's client, or an
+    /// agent. A key already paired redeems it only if it is already paired as
+    /// the same service, as the same agent for the same person, or with the
+    /// same role (see [`PeerSet::insert_as`]); the ticket is spent either
+    /// way. A `paired` that [`PairedAs::check`] refuses pairs nothing.
     pub fn issue_as(
         &self,
         addr: PeerAddr,

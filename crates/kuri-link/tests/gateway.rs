@@ -23,7 +23,8 @@ fn loopback() -> SocketAddr {
 }
 
 /// `echo`, `whoami`, which names the caller's key, `whose`, which names the
-/// person the gateway says the caller is, and `upper`, a stream.
+/// person the gateway says the caller is, `what` and `agent`, which say the
+/// rest of what it is, and `upper`, a stream.
 fn echo(name: &'static str) -> Methods {
     Methods::new()
         .unary("echo", move |_caller, args| async move {
@@ -40,6 +41,11 @@ fn echo(name: &'static str) -> Methods {
                 caller.role().map(|r| r.to_string()),
                 caller.service().map(|s| s.to_string()),
             ))
+        })
+        .typed("agent", |caller, (): ()| async move {
+            Ok(caller
+                .agent()
+                .map(|a| (a.name.to_string(), a.acts_for.to_string())))
         })
         .duplex("upper", |_caller, _args, mut io| async move {
             let fail = |e: std::io::Error| kuri_link::AppError::Failed(e.to_string());
@@ -346,6 +352,9 @@ async fn an_agent_pairs_by_ticket_and_is_no_one_to_a_back_end() {
     assert_eq!(phones.peers().paired_as(&tinker.id()), Some(paired));
     assert_eq!(what(&tinker, &home).await, (None, None));
     assert_eq!(whose(&tinker, &home).await, None);
+    let echo = tinker.connect(home.bound_addr(), APP).await.unwrap();
+    let agent: Option<(String, String)> = echo.call_typed("agent", &()).await.unwrap();
+    assert_eq!(agent, Some(("tinker".into(), "ana".into())));
     tinker.shutdown().await;
     library.shutdown().await;
     home.shutdown().await;
