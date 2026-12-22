@@ -81,6 +81,8 @@ Future<Map<String, Object?>> run(
       for (final bytes in upper) await streamUpper(client, bytes),
     ];
 
+    out['failed_stream_code'] = await failedStream(client);
+
     if (idle > Duration.zero) {
       await Future<void>.delayed(idle);
       w = Stopwatch()..start();
@@ -130,6 +132,32 @@ Future<Map<String, Object?>> streamUpper(LinkClient client, int bytes) async {
     'up_mib_s': mib / (sent / 1000),
     'down_mib_s': mib / ((total - sent) / 1000),
   };
+}
+
+/// The code a stream ends with here when its method fails partway, as `upper`
+/// does on what is no text. Then gives one up, while waiting to read.
+Future<int?> failedStream(LinkClient client) async {
+  Future<LinkError> end(LinkStream io) async {
+    try {
+      await io.readToEnd();
+    } on LinkError catch (e) {
+      return e;
+    }
+    throw StateError('a stream that broke off came to a clean end');
+  }
+
+  final none = cborOf(const CborNull());
+  final failed = await client.open(method: 'upper', argsCbor: none);
+  await failed.write(data: const [0xff]);
+  await failed.finish();
+  final code = (await end(failed)).streamCode;
+
+  final givenUp = await client.open(method: 'upper', argsCbor: none);
+  await givenUp.write(data: utf8.encode('not all'));
+  final waiting = end(givenUp);
+  await givenUp.reset(code: 17);
+  await waiting;
+  return code;
 }
 
 /// For the harness: `window.kuriLink.run({upper, idleMs})` resolves to the

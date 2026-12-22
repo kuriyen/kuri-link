@@ -308,6 +308,12 @@ answered:
 | `unknown` | A code from a newer back end. |
 | `null` | No answer came: a bad argument on this side, an unreachable back end, a broken stream. |
 
+Reading a stream throws one too when the back end broke off partway, so a
+`readToEnd` that returns has everything. Its `streamCode` is then the code the
+stream ended with: `1` when the method failed, `4` when the front end should
+open the stream again, and what your back end says from `16` on (see
+[Streams](#streams)).
+
 ### Streams
 
 A stream has two directions, and each ends on its own: cleanly, when its
@@ -318,23 +324,24 @@ reader that comes to the end has everything.
 - **A method that fails partway returns its error,** and `Methods::duplex`
   ends the stream with one on the caller's side. A `Service` of your own gets
   the same by making its handlers with `open_handler`.
-- **A side that gives up says so.** `io.reset(code)` ends both directions
-  with an error; `send.reset(code)` and `recv.stop(code)` one of them. Dropping
-  a stream ends it cleanly, which the other side takes for the whole. Codes
-  0 to 15 are Kuri Link's own, and yours start at 16.
+- **A side that gives up says so.** `io.reset(code)`, `io.reset(code: 17)` in
+  Dart, ends both directions with an error; `send.reset(code)` and
+  `recv.stop(code)` one of them. Dropping a stream, or disposing of it in
+  Dart, ends it cleanly, which the other side takes for the whole. Codes 0 to
+  15 are Kuri Link's own, and yours start at 16.
 - **A failed read or write says why** in `StreamError::of(&error)`: `Reset` or
-  `Stopped`, with the code. It is `None` when no one ended the stream, as when
-  the connection was lost.
+  `Stopped`, with the code, which is `streamCode` in Dart. It is `None` when no
+  one ended the stream, as when the connection was lost.
 - **A method that waits for something else than its stream,** such as news to
   pass on, waits for its caller to leave as well: `io.send.closed()`, in a
   `select!` with the news. Otherwise it goes on until there is something to
   write, long after the caller has gone, and counts as open all that time.
 - **A stream lasts as long as its caller's right to it.** Once the device is
   unpaired, or its person may no longer use the application, the stream ends
-  for both sides with the code `STREAM_DENIED`, and the next request says why.
-  When what the caller claims changes, such as whether its person is a minor,
-  it ends with `STREAM_CLAIMS_CHANGED`: the front end opens the method again,
-  which gets the claims as they are. A method that sends something in pieces
+  for both sides with the code `STREAM_DENIED` (3), and the next request says
+  why. When what the caller claims changes, such as whether its person is a
+  minor, it ends with `STREAM_CLAIMS_CHANGED` (4): the front end opens the
+  method again, which gets the claims as they are. A method that sends something in pieces
   should therefore let its caller say where to go on.
 - **Many streams leave room for calls.** A node runs 100 of them at once on a
   device's connection, and 1000 behind a gateway, where the devices share one.

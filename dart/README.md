@@ -59,13 +59,16 @@ final sum = cbor.decode(await client.call(
   returns the new address, to store in place of the old, or `null` once the
   client is disposed. Both are `null` in process.
 - `client.open(method, argsCbor)`: a `LinkStream` to a method the back end
-  serves with `Methods::duplex`: `write`, `finish`, `read`, `readToEnd`.
+  serves with `Methods::duplex`: `write`, `finish`, `read`, `readToEnd`, and
+  `reset(code)` to give up partway. Without it, the back end takes what it got
+  for the whole.
 - `client.isLocal()`.
 
 Failures throw `LinkError`. Its `fault` says how the back end answered
 (`denied`: pair first; `methodNotFound`; `badRequest`; `app`: the method
 failed), and is null when no answer came: a bad argument, an unreachable peer,
-a broken stream. On the wire `methodNotFound` is `no_such_method`; Dart
+a broken stream. Its `streamCode` is set when the back end ended a stream with
+an error, so that what was read is not the whole. On the wire `methodNotFound` is `no_such_method`; Dart
 reserves that name.
 
 ## One native library per app

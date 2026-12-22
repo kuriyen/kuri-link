@@ -17,7 +17,8 @@ pub const APP: &str = "echo";
 
 /// The service: `echo` returns its argument; `add` sums a pair of integers;
 /// `whoami` names the caller's key, or `in-process`; `upper` is a stream that
-/// sends back what it reads, upper-cased, once the caller finishes.
+/// sends back the text it reads, upper-cased, once the caller finishes, and
+/// fails if that is no text.
 pub fn methods() -> Methods {
     Methods::new()
         .unary("echo", |_caller, args| async move { Ok(args) })
@@ -33,10 +34,10 @@ pub fn methods() -> Methods {
         })
         .duplex("upper", |_caller, _args, mut io| async move {
             let fail = |e: std::io::Error| AppError::Failed(e.to_string());
-            let mut data = Vec::new();
-            io.recv.read_to_end(&mut data).await.map_err(fail)?;
+            let mut text = String::new();
+            io.recv.read_to_string(&mut text).await.map_err(fail)?;
             io.send
-                .write_all(&data.to_ascii_uppercase())
+                .write_all(text.to_ascii_uppercase().as_bytes())
                 .await
                 .map_err(fail)?;
             io.send.shutdown().await.map_err(fail)?;

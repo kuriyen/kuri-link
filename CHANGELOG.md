@@ -37,7 +37,8 @@ published, so an app with a Flutter front end depends on a tag.
   to a peer, and through a gateway both ways, which passes codes on
   unchanged. `SendHalf::closed` waits until the other side reads no more, for
   a method that has nothing to write just then. `Duplex::pipe`, a stream in
-  memory that ends the same ways, is public now.
+  memory that ends the same ways, is public now. In Dart, `LinkStream.reset`
+  gives a stream up, and `LinkError.streamCode` is the code one ended with.
 - **A method that fails partway ends its stream with an error.** One served
   with `Methods::duplex` that returns an error, or panics, used to end its
   stream cleanly. The caller's reads now fail with `STREAM_FAILED`. A method

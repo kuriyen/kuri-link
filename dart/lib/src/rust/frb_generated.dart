@@ -66,7 +66,7 @@ class KuriLinkLib
   String get codegenVersion => '2.13.0';
 
   @override
-  int get rustContentHash => 861466244;
+  int get rustContentHash => -1346040789;
 
   static const kDefaultExternalLibraryLoaderConfig =
       ExternalLibraryLoaderConfig(
@@ -146,6 +146,11 @@ abstract class KuriLinkLibApi extends BaseApi {
   });
 
   Future<Uint8List> crateApiLinkStreamReadToEnd({required LinkStream that});
+
+  Future<void> crateApiLinkStreamReset({
+    required LinkStream that,
+    required int code,
+  });
 
   Future<void> crateApiLinkStreamWrite({
     required LinkStream that,
@@ -833,6 +838,43 @@ class KuriLinkLibApiImpl extends KuriLinkLibApiImplPlatform
       );
 
   @override
+  Future<void> crateApiLinkStreamReset({
+    required LinkStream that,
+    required int code,
+  }) {
+    return handler.executeNormal(
+      NormalTask(
+        callFfi: (port_) {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          sse_encode_Auto_Ref_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerLinkStream(
+            that,
+            serializer,
+          );
+          sse_encode_u_32(code, serializer);
+          pdeCallFfi(
+            generalizedFrbRustBinding,
+            serializer,
+            funcId: 20,
+            port: port_,
+          );
+        },
+        codec: SseCodec(
+          decodeSuccessData: sse_decode_unit,
+          decodeErrorData: null,
+        ),
+        constMeta: kCrateApiLinkStreamResetConstMeta,
+        argValues: [that, code],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiLinkStreamResetConstMeta => const TaskConstMeta(
+    debugName: "LinkStream_reset",
+    argNames: ["that", "code"],
+  );
+
+  @override
   Future<void> crateApiLinkStreamWrite({
     required LinkStream that,
     required List<int> data,
@@ -849,7 +891,7 @@ class KuriLinkLibApiImpl extends KuriLinkLibApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 20,
+            funcId: 21,
             port: port_,
           );
         },
@@ -875,7 +917,7 @@ class KuriLinkLibApiImpl extends KuriLinkLibApiImplPlatform
       SyncTask(
         callFfi: () {
           final serializer = SseSerializer(generalizedFrbRustBinding);
-          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 21)!;
+          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 22)!;
         },
         codec: SseCodec(
           decodeSuccessData: sse_decode_list_prim_u_8_strict,
@@ -901,7 +943,7 @@ class KuriLinkLibApiImpl extends KuriLinkLibApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 22,
+            funcId: 23,
             port: port_,
           );
         },
@@ -927,7 +969,7 @@ class KuriLinkLibApiImpl extends KuriLinkLibApiImplPlatform
         callFfi: () {
           final serializer = SseSerializer(generalizedFrbRustBinding);
           sse_encode_String(ticket, serializer);
-          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 23)!;
+          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 24)!;
         },
         codec: SseCodec(
           decodeSuccessData: sse_decode_peer_addr,
@@ -1150,6 +1192,12 @@ class KuriLinkLibApiImpl extends KuriLinkLibApiImplPlatform
   }
 
   @protected
+  int dco_decode_box_autoadd_u_32(dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    return raw as int;
+  }
+
+  @protected
   FaultCode dco_decode_fault_code(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     return FaultCode.values[raw as int];
@@ -1165,11 +1213,12 @@ class KuriLinkLibApiImpl extends KuriLinkLibApiImplPlatform
   LinkError dco_decode_link_error(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     final arr = raw as List<dynamic>;
-    if (arr.length != 2)
-      throw Exception('unexpected arr length: expect 2 but see ${arr.length}');
+    if (arr.length != 3)
+      throw Exception('unexpected arr length: expect 3 but see ${arr.length}');
     return LinkError(
       fault: dco_decode_opt_box_autoadd_fault_code(arr[0]),
       message: dco_decode_String(arr[1]),
+      streamCode: dco_decode_opt_box_autoadd_u_32(arr[2]),
     );
   }
 
@@ -1251,6 +1300,12 @@ class KuriLinkLibApiImpl extends KuriLinkLibApiImplPlatform
   PeerAddr? dco_decode_opt_box_autoadd_peer_addr(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     return raw == null ? null : dco_decode_box_autoadd_peer_addr(raw);
+  }
+
+  @protected
+  int? dco_decode_opt_box_autoadd_u_32(dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    return raw == null ? null : dco_decode_box_autoadd_u_32(raw);
   }
 
   @protected
@@ -1511,6 +1566,12 @@ class KuriLinkLibApiImpl extends KuriLinkLibApiImplPlatform
   }
 
   @protected
+  int sse_decode_box_autoadd_u_32(SseDeserializer deserializer) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    return (sse_decode_u_32(deserializer));
+  }
+
+  @protected
   FaultCode sse_decode_fault_code(SseDeserializer deserializer) {
     // Codec=Sse (Serialization based), see doc to use other codecs
     var inner = sse_decode_i_32(deserializer);
@@ -1528,7 +1589,12 @@ class KuriLinkLibApiImpl extends KuriLinkLibApiImplPlatform
     // Codec=Sse (Serialization based), see doc to use other codecs
     var var_fault = sse_decode_opt_box_autoadd_fault_code(deserializer);
     var var_message = sse_decode_String(deserializer);
-    return LinkError(fault: var_fault, message: var_message);
+    var var_streamCode = sse_decode_opt_box_autoadd_u_32(deserializer);
+    return LinkError(
+      fault: var_fault,
+      message: var_message,
+      streamCode: var_streamCode,
+    );
   }
 
   @protected
@@ -1639,6 +1705,17 @@ class KuriLinkLibApiImpl extends KuriLinkLibApiImplPlatform
 
     if (sse_decode_bool(deserializer)) {
       return (sse_decode_box_autoadd_peer_addr(deserializer));
+    } else {
+      return null;
+    }
+  }
+
+  @protected
+  int? sse_decode_opt_box_autoadd_u_32(SseDeserializer deserializer) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+
+    if (sse_decode_bool(deserializer)) {
+      return (sse_decode_box_autoadd_u_32(deserializer));
     } else {
       return null;
     }
@@ -1920,6 +1997,12 @@ class KuriLinkLibApiImpl extends KuriLinkLibApiImplPlatform
   }
 
   @protected
+  void sse_encode_box_autoadd_u_32(int self, SseSerializer serializer) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    sse_encode_u_32(self, serializer);
+  }
+
+  @protected
   void sse_encode_fault_code(FaultCode self, SseSerializer serializer) {
     // Codec=Sse (Serialization based), see doc to use other codecs
     sse_encode_i_32(self.index, serializer);
@@ -1936,6 +2019,7 @@ class KuriLinkLibApiImpl extends KuriLinkLibApiImplPlatform
     // Codec=Sse (Serialization based), see doc to use other codecs
     sse_encode_opt_box_autoadd_fault_code(self.fault, serializer);
     sse_encode_String(self.message, serializer);
+    sse_encode_opt_box_autoadd_u_32(self.streamCode, serializer);
   }
 
   @protected
@@ -2052,6 +2136,16 @@ class KuriLinkLibApiImpl extends KuriLinkLibApiImplPlatform
     sse_encode_bool(self != null, serializer);
     if (self != null) {
       sse_encode_box_autoadd_peer_addr(self, serializer);
+    }
+  }
+
+  @protected
+  void sse_encode_opt_box_autoadd_u_32(int? self, SseSerializer serializer) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+
+    sse_encode_bool(self != null, serializer);
+    if (self != null) {
+      sse_encode_box_autoadd_u_32(self, serializer);
     }
   }
 
@@ -2289,13 +2383,22 @@ class LinkStreamImpl extends RustOpaque implements LinkStream {
       KuriLinkLib.instance.api.crateApiLinkStreamFinish(that: this);
 
   /// Up to `max` bytes, and never more than 1 MiB, as soon as any arrive.
-  /// Empty means the back end finished its side.
+  /// Empty means the back end finished its side; if it broke off instead,
+  /// this fails (see [`LinkError::stream_code`]).
   Future<Uint8List> read({required int max}) =>
       KuriLinkLib.instance.api.crateApiLinkStreamRead(that: this, max: max);
 
-  /// Everything until the back end finishes its side.
+  /// Everything until the back end finishes its side. Fails if it broke off
+  /// instead (see [`LinkError::stream_code`]).
   Future<Uint8List> readToEnd() =>
       KuriLinkLib.instance.api.crateApiLinkStreamReadToEnd(that: this);
+
+  /// Gives up on the stream, in both directions: the back end's reads and
+  /// writes fail with `code`, and so do this side's, also those under way.
+  /// Codes 0 to 15 are Kuri Link's own; an app gives 16 and up meanings of
+  /// its own. Does nothing to a direction that has ended.
+  Future<void> reset({required int code}) =>
+      KuriLinkLib.instance.api.crateApiLinkStreamReset(that: this, code: code);
 
   /// Sends `data`, all of it.
   Future<void> write({required List<int> data}) =>

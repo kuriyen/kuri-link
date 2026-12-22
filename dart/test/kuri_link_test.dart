@@ -32,6 +32,12 @@ final none = Uint8List(0);
 Matcher faultOf(FaultCode? code) =>
     throwsA(isA<LinkError>().having((e) => e.fault, 'fault', code));
 
+Matcher streamEndedWith(int? code) => throwsA(
+  isA<LinkError>()
+      .having((e) => e.streamCode, 'streamCode', code)
+      .having((e) => e.fault, 'fault', null),
+);
+
 /// The same assertions, run against a back end over the network and one in
 /// this process: a front end must not be able to tell them apart.
 Future<void> exercise(LinkClient client, String expectedCaller) async {
@@ -58,6 +64,21 @@ Future<void> exercise(LinkClient client, String expectedCaller) async {
   await both.write(data: utf8.encode('both ways'));
   await both.finish();
   expect(utf8.decode(await reading), 'BOTH WAYS');
+
+  // A method that fails partway ends its stream with an error, not as if
+  // there were no more.
+  final failed = await client.open(method: 'upper', argsCbor: none);
+  await failed.write(data: [0xff]);
+  await failed.finish();
+  await expectLater(failed.readToEnd(), streamEndedWith(1));
+
+  // This side can give up as well, on a read under way too.
+  final givenUp = await client.open(method: 'upper', argsCbor: none);
+  await givenUp.write(data: utf8.encode('not all'));
+  final waiting = expectLater(givenUp.readToEnd(), streamEndedWith(null));
+  await givenUp.reset(code: 17);
+  await waiting;
+  await expectLater(givenUp.write(data: [0]), streamEndedWith(null));
 
   await expectLater(
     client.call(method: 'nope', argsCbor: none),

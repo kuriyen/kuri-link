@@ -2,16 +2,19 @@
 //! are the Dart package's API; keep them plain.
 
 use std::fmt;
+use std::future::Future;
+use std::io;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::str::FromStr;
 
 use flutter_rust_bridge::frb;
 use kuri_link::{
-    CallError, Node, NodeKey, PeerId, RecvHalf, RelayUrl, Relays, SendHalf, Ticket, Value,
+    CallError, Node, NodeKey, PeerId, RecvHalf, RelayUrl, Relays, SendHalf, StreamError, Ticket,
+    Value,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::sync::Mutex;
+use tokio::sync::{watch, Mutex};
 
 /// How to reach a peer: its key, plus any addresses known out of band.
 #[derive(Debug, Clone)]
@@ -72,6 +75,13 @@ pub struct LinkError {
     /// a broken stream.
     pub fault: Option<FaultCode>,
     pub message: String,
+    /// Set when the other end ended a stream with an error, so that what was
+    /// read is not the whole of it: the code it gave. 1: the method failed.
+    /// 2: the gateway lost the back end. 3: this device may no longer have the
+    /// stream, and the next request says why. 4: what this device claims, such
+    /// as whether its person is a minor, has changed; open the stream again.
+    /// From 16 on, the app's own.
+    pub stream_code: Option<u32>,
 }
 
 impl LinkError {
@@ -79,6 +89,14 @@ impl LinkError {
         LinkError {
             fault: None,
             message: message.into(),
+            stream_code: None,
+        }
+    }
+
+    fn stream(e: io::Error) -> LinkError {
+        LinkError {
+            stream_code: StreamError::of(&e).map(|e| e.code()),
+            ..LinkError::other(e)
         }
     }
 
@@ -103,7 +121,7 @@ impl From<CallError> for LinkError {
         match e {
             CallError::Fault(fault) => LinkError {
                 fault: Some(fault.code.into()),
-                message: fault.message,
+                ..LinkError::new(fault.message)
             },
             other => LinkError::other(other),
         }
@@ -392,6 +410,7 @@ impl LinkClient {
         Ok(LinkStream {
             send: Mutex::new(io.send),
             recv: Mutex::new(io.recv),
+            given_up: watch::Sender::new(false),
         })
     }
 }
@@ -425,50 +444,75 @@ fn decode_args(args_cbor: &[u8]) -> Result<Value, LinkError> {
 
 /// Both directions of an opened method. Writing and reading can run at the
 /// same time; [`LinkStream::finish`] ends what this side sends.
+///
+/// Disposing of a stream ends it as `finish` does. If this side gives up
+/// partway, call [`LinkStream::reset`] first, or the back end takes what it got
+/// for the whole.
 pub struct LinkStream {
     send: Mutex<Box<dyn SendHalf>>,
     recv: Mutex<Box<dyn RecvHalf>>,
+    /// Set by `reset`, so that what is under way lets go of its half.
+    given_up: watch::Sender<bool>,
 }
 
 impl LinkStream {
     /// Sends `data`, all of it.
     pub async fn write(&self, data: Vec<u8>) -> Result<(), LinkError> {
-        let mut send = self.send.lock().await;
-        send.write_all(&data).await.map_err(LinkError::other)
+        self.unless_reset(async { self.send.lock().await.write_all(&data).await })
+            .await
     }
 
     /// Ends this side of the stream: the back end reads end-of-stream.
     pub async fn finish(&self) -> Result<(), LinkError> {
-        let mut send = self.send.lock().await;
-        send.shutdown().await.map_err(LinkError::other)
+        self.unless_reset(async { self.send.lock().await.shutdown().await })
+            .await
+    }
+
+    /// Gives up on the stream, in both directions: the back end's reads and
+    /// writes fail with `code`, and so do this side's, also those under way.
+    /// Codes 0 to 15 are Kuri Link's own; an app gives 16 and up meanings of
+    /// its own. Does nothing to a direction that has ended.
+    pub async fn reset(&self, code: u32) {
+        self.given_up.send_replace(true);
+        self.send.lock().await.reset(code);
+        self.recv.lock().await.stop(code);
     }
 
     /// Up to `max` bytes, and never more than 1 MiB, as soon as any arrive.
-    /// Empty means the back end finished its side.
+    /// Empty means the back end finished its side; if it broke off instead,
+    /// this fails (see [`LinkError::stream_code`]).
     pub async fn read(&self, max: u32) -> Result<Vec<u8>, LinkError> {
         // The buffer is allocated before anything arrives, so a large `max`
         // must not become a large allocation.
         let mut buf = vec![0; max.min(MAX_READ) as usize];
         let n = self
-            .recv
-            .lock()
-            .await
-            .read(&mut buf)
-            .await
-            .map_err(LinkError::other)?;
+            .unless_reset(async { self.recv.lock().await.read(&mut buf).await })
+            .await?;
         buf.truncate(n);
         Ok(buf)
     }
 
-    /// Everything until the back end finishes its side.
+    /// Everything until the back end finishes its side. Fails if it broke off
+    /// instead (see [`LinkError::stream_code`]).
     pub async fn read_to_end(&self) -> Result<Vec<u8>, LinkError> {
         let mut buf = Vec::new();
-        self.recv
-            .lock()
-            .await
-            .read_to_end(&mut buf)
-            .await
-            .map_err(LinkError::other)?;
+        self.unless_reset(async { self.recv.lock().await.read_to_end(&mut buf).await })
+            .await?;
         Ok(buf)
+    }
+
+    /// What `work` on a half comes to, unless this side resets the stream.
+    async fn unless_reset<T>(
+        &self,
+        work: impl Future<Output = io::Result<T>>,
+    ) -> Result<T, LinkError> {
+        let mut given_up = self.given_up.subscribe();
+        tokio::select! {
+            biased;
+            _ = given_up.wait_for(|given_up| *given_up) => {
+                Err(LinkError::new("this side reset the stream"))
+            }
+            done = work => done.map_err(LinkError::stream),
+        }
     }
 }

@@ -8,7 +8,7 @@ import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 import 'package:freezed_annotation/freezed_annotation.dart' hide protected;
 part 'api.freezed.dart';
 
-// These functions are ignored because they are not marked as `pub`: `bind`, `decode_args`, `from_core`, `new`, `other`, `parse`
+// These functions are ignored because they are not marked as `pub`: `bind`, `decode_args`, `from_core`, `new`, `other`, `parse`, `stream`, `unless_reset`
 // These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `assert_fields_are_eq`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `eq`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `from`, `from`
 
 /// A fresh device key for [`LinkNode::start_with_key`]: 32 bytes, the
@@ -144,11 +144,19 @@ abstract class LinkStream implements RustOpaqueInterface {
   Future<void> finish();
 
   /// Up to `max` bytes, and never more than 1 MiB, as soon as any arrive.
-  /// Empty means the back end finished its side.
+  /// Empty means the back end finished its side; if it broke off instead,
+  /// this fails (see [`LinkError::stream_code`]).
   Future<Uint8List> read({required int max});
 
-  /// Everything until the back end finishes its side.
+  /// Everything until the back end finishes its side. Fails if it broke off
+  /// instead (see [`LinkError::stream_code`]).
   Future<Uint8List> readToEnd();
+
+  /// Gives up on the stream, in both directions: the back end's reads and
+  /// writes fail with `code`, and so do this side's, also those under way.
+  /// Codes 0 to 15 are Kuri Link's own; an app gives 16 and up meanings of
+  /// its own. Does nothing to a direction that has ended.
+  Future<void> reset({required int code});
 
   /// Sends `data`, all of it.
   Future<void> write({required List<int> data});
@@ -199,7 +207,15 @@ class LinkError implements FrbException {
   final FaultCode? fault;
   final String message;
 
-  const LinkError({this.fault, required this.message});
+  /// Set when the other end ended a stream with an error, so that what was
+  /// read is not the whole of it: the code it gave. 1: the method failed.
+  /// 2: the gateway lost the back end. 3: this device may no longer have the
+  /// stream, and the next request says why. 4: what this device claims, such
+  /// as whether its person is a minor, has changed; open the stream again.
+  /// From 16 on, the app's own.
+  final int? streamCode;
+
+  const LinkError({this.fault, required this.message, this.streamCode});
 
   @override
   String toString() => fault == null
@@ -207,7 +223,7 @@ class LinkError implements FrbException {
       : 'LinkError(${fault!.name}): $message';
 
   @override
-  int get hashCode => fault.hashCode ^ message.hashCode;
+  int get hashCode => fault.hashCode ^ message.hashCode ^ streamCode.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -215,7 +231,8 @@ class LinkError implements FrbException {
       other is LinkError &&
           runtimeType == other.runtimeType &&
           fault == other.fault &&
-          message == other.message;
+          message == other.message &&
+          streamCode == other.streamCode;
 }
 
 /// The path a remote client's requests use at one moment.
