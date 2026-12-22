@@ -56,18 +56,26 @@ code:  bad_request | unsupported_version | denied | no_such_method | app
 addr:  C→S Header{v:1, op:"open", method:"kuri-link.addr", cred?} [FIN]
        S→C Reply{"ok": null}, then frames {"id": bytes(32), "ip": ["addr:port", …]?,
        "relay": ["url", …]?}: the back end's address now, then each change
+speak: C→S Header{v:1, op:"open", method:"kuri-link.speak", args: statement | null}
+       S→C Reply{"ok": {"for": seconds}} | {"ok": {"challenge": bytes(32), "now": seconds}}
+       and after a challenge: C→S statement, S→C Reply{"ok": {"for": seconds}}
+       statement = {"key": bytes(32), "from": seconds, "until": seconds, "sig": bytes(64)}
 ```
 
 - **Reserved method names.** Names starting with `kuri-link.` belong to the
   library, not to applications: a request for one never reaches a service,
-  and a node refuses at `bind` a service that lists one. One is defined.
-  Every application a back end serves answers `kuri-link.addr` itself: an
-  `open` whose
-  stream carries the back end's own address, then each change of it, at most
-  one a second. A client asks once it makes its first request, with that
-  request's credential, so the authorizer decides as for any method, and
-  decides again before each change is sent. A back end from before this method
-  answers `no_such_method`, and the client stops asking.
+  and a node refuses at `bind` a service that lists one. Every application a
+  back end serves answers two of them itself.
+  - `kuri-link.addr`, an `open` whose stream carries the back end's own
+    address, then each change of it, at most one a second. A client asks once
+    it makes its first request, with that request's credential, so the
+    authorizer decides as for any method, and decides again before each change
+    is sent. A back end from before this method answers `no_such_method`, and
+    the client stops asking.
+  - `kuri-link.speak`, by which a connection's key says that it speaks for
+    another: see [Web pages: a key that only signs](#web-pages-a-key-that-only-signs).
+    The authorizer is not asked about it, as it is not about a handshake: it
+    decides nothing but who is calling.
 
 ### How a stream ends
 
@@ -146,7 +154,9 @@ does not read.
 
 - **Identity.** A node's key is its address. The QUIC/TLS handshake authenticates
   both ends by key (raw public keys), end to end — a relay forwards ciphertext
-  and cannot impersonate either side.
+  and cannot impersonate either side. A web page's node is the one exception: it
+  connects as a key of the moment, and its long-term key signs that this one
+  speaks for it (see [Web pages](#web-pages-a-key-that-only-signs)).
 - **Authorization.** `Authorizer::authorize` runs for every request, with the
   proven peer key, app, method, and an opaque credential. Per request, so a
   revoked or expired credential stops working on the next call; and again for
@@ -154,7 +164,8 @@ does not read.
   [When access is taken back](#when-access-is-taken-back)).
 - **Holder-bound credentials need no extra challenge.** If a credential names
   the key it is issued to, the authorizer only checks that this key equals the
-  connection's peer key. The handshake has already proven possession of that key.
+  request's peer key. The handshake, or the signature by which the connection
+  speaks for that key, has already proven possession of it.
 - **Defaults are closed.** The `DenyAll` authorizer is the default, and relays
   are off unless chosen. Relay operators see metadata (who, when, how much) but
   never content.
@@ -298,13 +309,112 @@ signed    = "kuri-link/pair-key/v1" 0x00 ‖ issuer id (32) ‖ temporary public
   the page, so it stays out of that server's logs and out of `Referer`; the
   page reads it and removes it from the address bar and the history with
   `history.replaceState`. After it is redeemed, the ticket is worth nothing.
-- **The long-term key in a browser is extractable.** Kuri Link in WebAssembly
-  needs the key's raw bytes, so the page cannot keep it as a non-extractable
-  WebCrypto key; it stores the bytes where the page can read them. Script
-  injected into the page's origin can read them too and become that device.
-  So who serves the page, and from which origin, is part of the security
-  model, not only of deployment: the origin should serve that page alone,
-  with a strict content security policy.
+
+### Web pages: a key that only signs
+
+Bytes that a web page can read, any code that gets into the page can read too,
+wherever the page keeps them: it takes them away once, and is that device from
+then on, anywhere, until someone thinks of unpairing it. A browser can keep a
+key from the page. WebCrypto makes an Ed25519 key that signs for the page and is
+never given out, and IndexedDB keeps it from one visit to the next. But iroh
+connects only as a key whose bytes it is given. So a page's node has two:
+
+- its **identity**, the browser's key, which the back end pairs and which only
+  signs;
+- a **transport key**, which it connects as: made by the page for itself, held
+  in memory, written nowhere, and gone with the page. The next visit has
+  another, and so has each back end the page connects to.
+
+The identity signs short-lived statements that the transport key speaks for it.
+`NodeBuilder::identity` makes such a node from any `Signer`; `WebKey` is the
+browser's, for WebAssembly. It pairs with a ticket that has a temporary key, as
+above, and the identity is what the back end admits.
+
+```
+speak = "kuri-link/speak/v1" 0x00 ‖ to (32) ‖ identity (32) ‖ transport key (32)
+        ‖ from (8) ‖ until (8) ‖ challenge (32)
+carry = "kuri-link/carry/v1" 0x00 ‖ to (32) ‖ identity (32) ‖ transport key (32)
+        ‖ from (8) ‖ until (8)
+to          the key of the gateway, or of the back end the page connects to
+from, until seconds since 1970 (UTC), big-endian
+token       base64url(0x01 ‖ identity ‖ from ‖ until ‖ signature of carry), no padding
+```
+
+- **It speaks on each connection.** The first thing a page does on a connection
+  is to open `kuri-link.speak` with a statement. The challenge in it is drawn
+  from that connection's own TLS session (an exporter, RFC 8446, section 7.5),
+  so it costs one round trip and no second one. From then on every request on
+  the connection is the identity's, as if the handshake had proved it: the
+  authorizer is asked about that key, with its scope, person and role, and a
+  back end behind the gateway sees it as the caller. A connection never speaks
+  for a second key. At the applications `pair` and `gateway`, where a key is
+  paired or registers itself, none speaks for another.
+- **It says nothing before the node has proven its key.** The page speaks once
+  the handshake is done. That an application is not served comes earlier, from
+  whatever has the address (see `ConnectFailure::NotServed`). The page has said
+  nothing by then, reports it as any device does, and forgets nothing for it:
+  neither its pairing nor the transport key, which it goes on with.
+- **It is carried by a statement too.** A relay that carries only paired keys
+  knows a page by its transport key alone. So the page shows it a second kind
+  of statement, as the token an iroh relay is given, and whoever answers for
+  the relay asks `Statements::carried`: is it signed for this gateway and this
+  transport key, does it hold now, and is the identity one that the relay
+  carries from this origin. The relay a gateway serves itself does. This
+  statement opens nothing but the relay: each request still needs the first.
+- **What makes a statement good.** The node puts its own key, the transport key
+  that the handshake proved and the challenge into what it verifies, and never
+  reads them from the page. So a statement for another gateway, another
+  transport key or another connection does not verify. It has to hold now, by
+  the node's clock, for no more than ten minutes in all, or a day at a relay. It
+  may start up to a minute ahead, and not before the node itself started. A page
+  whose clock is wrong is told the node's time with a challenge, and signs that.
+- **Unpairing is as immediate as for any device.** A statement says who is
+  calling, and nothing of whether they may. That is asked about the identity, at
+  each request and again of those under way (see
+  [When access is taken back](#when-access-is-taken-back)). So an unpaired page's
+  open streams end at once, whatever its statement says, its next request is
+  refused, and its relay does not carry it again.
+- **It goes on while the connection does.** Halfway through a statement the
+  page asks for a challenge on the same connection, beside its streams and not
+  counted with them, and signs that. Nothing in flight notices. When a statement ends and no other was
+  said, the page is gone, or the thief is: the node closes the connection, and
+  the streams on it end.
+- **None can be signed ahead for a connection.** Its challenge does not exist
+  until the connection does, or until the node makes it. So what code in a page
+  can carry off, the transport key and a connection's keys, is worth something
+  for ten minutes after the page last signed, and a minute more for clocks. A
+  relay's statement can be signed ahead, as a relay gives nothing to sign, and
+  lasts a day because a node cannot show another without a new transport key.
+  It is of use only with the transport key's secret, until the identity is
+  unpaired, and only to be carried.
+- **Why ten minutes.** Shorter leaves a thief less. But a browser runs the
+  timers of a page in the background once a minute or less often, so a
+  statement has to last a few of those with room for one that fails. Saying one
+  is a signature and a small request, so ten minutes cost nothing to speak of.
+  `NodeBuilder::statement_time` makes it shorter, never longer.
+- **Old and new.** A page that connects as a key it keeps in bytes is served as
+  before. A page with a browser's key needs a gateway or back end that knows
+  statements. An older one refuses its transport key, at the relay or at the
+  first request, as it refuses any key it never paired, and the page is told
+  what that means.
+- **A key that was ever bytes is not brought over.** It may have been copied
+  already, and a browser's key made from it would be no safer. Such a page pairs
+  a new key, and the old one is unpaired.
+
+What it does not solve:
+
+- **Code in the page is the page.** While the page is open, whatever runs in it
+  can make requests, and have the browser sign new statements. It can do no more
+  once the page is closed, and nothing from another machine beyond the times
+  above. So who serves the page, and from which origin, stays part of the
+  security model, not only of deployment: the origin should serve that page
+  alone, with a strict content security policy.
+- **The browser has to keep the key somewhere.** It is in its profile on disk.
+  Whoever can read that can read the key, as they can read the passwords and
+  sessions in it.
+- **The browser may drop it,** with the rest of a site's data: when its person
+  clears it, or when the browser runs short of room, unless the page was granted
+  persistent storage. The page then pairs anew.
 
 ## Reaching a back end from outside
 
@@ -408,6 +518,10 @@ with ALPN kuri-link/1/<app>    pairing and authorizer       and register their a
   next to the code it scans. A device that has no other way in, such as a web
   page, gets a ticket with a temporary key, which the relay carries while the
   ticket is live (see [Pairing through a relay](#pairing-through-a-relay-tickets-with-a-temporary-key)).
+  A page whose key only signs connects as a key that is not paired, and shows a
+  statement in which the paired one speaks for it. Only the relay that the
+  gateway serves itself sees that: an `iroh-relay` beside it passes the
+  gateway's answer on a key, and not what the key was shown with.
 - **A back end that calls others does so on the same node.** It is then
   paired twice under one key: with the gateway's back ends, to serve, and
   with the devices, as a service's client, to call. The two are separate
@@ -425,7 +539,7 @@ with ALPN kuri-link/1/<app>    pairing and authorizer       and register their a
   `open` work unchanged. QUIC flow control on both legs bounds what the
   gateway buffers.
 - **Authorization happens at the gateway.** Its authorizer sees the phone's
-  key proven by the handshake, the app, the method and the credential, as a
+  key as its connection proved it, the app, the method and the credential, as a
   back end's does today; by default it admits the paired phones. Unpairing a
   phone there ends its open streams to every back end, and refuses it
   everywhere from its next request. The gateway is
@@ -543,6 +657,7 @@ does not find the gateway until its address is given again.
 | Hook | Default | Purpose |
 |---|---|---|
 | key (`secret_key`, `load_or_create_key`) | ephemeral key | the node's identity |
+| `Signer` (`identity`) | none | a long-term key that signs without giving itself out, as a web page's `WebKey` |
 | `Authorizer` | `DenyAll`, or the paired set with pairing on | who may call what |
 | `Pairing` | off | let devices join by one-time ticket |
 | `Relays` | `None` | which relays may carry traffic |
@@ -562,9 +677,10 @@ does not find the gateway until its address is given again.
 - Typed Dart clients generated from Rust service definitions. Today the Dart
   side calls by method name with CBOR bytes.
 - A server-streaming helper. Today it is built on `open`.
-- Browser front ends. Their pairing is here (tickets with a temporary key), but
-  the library does not yet build for WebAssembly. A page can only ever go
-  through a relay, because browsers cannot open raw UDP.
+- Web pages in browsers other than Chrome. By their documentation, Firefox has
+  had Ed25519 in WebCrypto since 129 and Safari since 17, but no one has tried a
+  page there, nor whether an iPhone's Safari keeps the key from one visit to the
+  next.
 - Device names in pairing, so a list of paired devices or an unpair screen can
   show more than a key prefix. A paired browser is listed among the phones and
   looks like one, which is one more reason for them.

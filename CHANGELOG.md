@@ -85,6 +85,32 @@ published, so an app with a Flutter front end depends on a tag.
   that makes a `Duplex` of a reader and a writer of its own type implements
   the two traits for them; tokio's halves have them, without a way to tell the
   other side of an error.
+- **A web page's key can stay in its browser.** Until now a page kept the bytes
+  of the key it paired with, and any code that got into the page could take them
+  and be that device from then on, anywhere. Now the browser makes the key and
+  gives it to no one. The page connects as a key made for the visit, which is
+  held in memory and written nowhere, and shows a statement of at most ten
+  minutes, signed by the browser, that it speaks for the paired one. It renews
+  that while a connection is in use, and streams run on. The key it paired is
+  the one everything is asked about: a page that is unpaired loses its open
+  streams at once, and its next request is refused, as any device's is.
+  - Dart: `pairWebPage`, `LinkNode.startInWebPage`, `webKeyId`, `forgetWebKey`.
+  - Rust: `NodeBuilder::identity` takes any `Signer`; `WebKey` is the browser's,
+    for `wasm32-unknown-unknown`; `NodeBuilder::statement_time`;
+    `Error::Refused`, `PairError::Signing` and `PairError::NoTemporaryKey`.
+  - Every node that serves takes such statements, with no setting: on a
+    connection they are said by the reserved method `kuri-link.speak`. Nothing
+    is admitted that was not before: each request is still asked about, with the
+    paired key.
+  - The relay a gateway serves itself (`--serve-relay`) carries such pages. An
+    `iroh-relay` beside it (`--relay-access`) cannot. A relay of your own asks
+    `Statements::carried`.
+- **To move a page over,** update the gateway first, then pair the page anew
+  with `pairWebPage`, delete the old key's bytes from its storage and unpair the
+  old key. That one may have been copied, so it is not brought over. The home
+  should put the new pairing in the old one's place, or its list of devices
+  grows by one for each page: see "In a web page" in the integration guide. A
+  page that goes on with `startWithKey` works as before.
 
 ## 0.8.0 — 2026-12-22
 

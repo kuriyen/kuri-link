@@ -32,7 +32,7 @@ in [`design.md`](design.md).
 | iOS | Runs on the simulator. `examples/app` builds for devices and the simulator, and its integration test passes on the simulator with the back end in process and in another process over loopback; no device has run it yet. Needs libc pinned for now (step 2). |
 | Fuchsia, arm64 | Runs as a back end, not as a front end: no Flutter, no Dart. The echo server, built for `aarch64-unknown-fuchsia` with the Fuchsia SDK, has served a Linux front end on a Khadas VIM3 over Ethernet and WiFi, and reached a relay before the board had set its clock. Some dependencies need patches (step 4). |
 | Windows | Not yet. Nothing here builds or bundles the native library for it, and nothing has been tested on it. |
-| Web (`wasm32-unknown-unknown`) | Works in Chrome through a relay only, since a page cannot open raw UDP. The library and `kuri-link-ffi` build there without port mapping, mDNS or network watching. `examples/web`, a Flutter web app, pairs with a browser ticket, calls and streams through a relay that carries only paired keys, under a strict Content-Security-Policy; tested in headless Chrome against a local relay, by hand: CI only checks that the Rust side builds and lints for the web, and analyzes the Dart side. Where a page keeps its key is the app's to choose (step 2). |
+| Web (`wasm32-unknown-unknown`) | Works in Chrome through a relay only, since a page cannot open raw UDP. The library and `kuri-link-ffi` build there without port mapping, mDNS or network watching. `examples/web`, a Flutter web app, pairs with a browser ticket, calls and streams through a relay that carries only paired keys, under a strict Content-Security-Policy; tested in headless Chrome on one machine, by hand: CI only checks that the Rust side builds and lints for the web, and analyzes the Dart side. Its browser keeps the page's key and gives it to no one, which takes Ed25519 in WebCrypto: Chrome 137 or later, and by their documentation Firefox 129 and Safari 17, where nobody has tried it (step 2). |
 
 ## Versions
 
@@ -227,14 +227,64 @@ the version of the `wasm-bindgen` crate in your `Cargo.lock`. Keep tokio's
 `rt-multi-thread` feature off the web build (`kuri-link-ffi/Cargo.toml` shows
 how): tokio refuses it on wasm32.
 
-Load it with `loadWebLibrary` instead of opening a file, and start the node
-with a key the page keeps, since a page has no file of its own:
+Load it with `loadWebLibrary` instead of opening a file, pair the page once,
+with a ticket for a browser (step 5), and start its node by the name the key was
+paired under:
 
 ```dart
 await KuriLinkLib.init(externalLibrary: await loadWebLibrary());
-final key = stored ?? newKey(); // 32 bytes: keep them, as a secret
-final node = await LinkNode.startWithKey(key: key, relays: relays);
+
+// Once. What comes back is where the back end is, which is no secret.
+save(await pairWebPage(name: 'calc', ticket: ticket));
+
+// On that visit and on every later one.
+final node = await LinkNode.startInWebPage(name: 'calc');
+final client = await node.connect(peer: stored, app: 'calc');
 ```
+
+**The browser keeps the page's key.** It makes the key, signs with it for the
+page, and gives its bytes to no one, so code that gets into the page cannot
+carry the device off. The node connects as another key, made for the visit and
+written nowhere, and shows the back end a statement of ten minutes, signed by
+the browser, that it speaks for the paired one. It renews that by itself while a
+connection is in use, streams included. A page that is unpaired is out as any
+device is: its open streams end at once, and its next request is refused. What
+follows from it:
+
+- **The gateway must be of the page's release or later,** or the back end, where
+  the page reaches one without a gateway. And a relay that carries only paired
+  devices must be the one the gateway serves itself (`--serve-relay`, see Relays
+  below). Otherwise the page is refused, and `LinkError` says that this may be
+  why.
+- **The page needs `https://`,** or `localhost`: elsewhere browsers have no
+  WebCrypto.
+- **Code in the page is still the page while it is open:** it can make requests
+  and have the browser sign. So the page should be the only thing on its origin,
+  with a strict content security policy.
+- **Keys belong to the origin.** All pages on it share them by their names: give
+  each back end a name of its own. `webKeyId(name)` says which device a name is,
+  and is `null` before pairing.
+- **The browser may drop the key** with the rest of the site's data: when its
+  person clears it, when room runs short, and in Safari after seven days of use
+  without a visit to the site. Ask for persistent storage
+  (`navigator.storage.persist()`) where that matters, and pair again when
+  `webKeyId` is `null`. The old device stays in the back end's list until it is
+  unpaired there.
+- **A page that kept `newKey()`'s bytes pairs anew.** Such a key may have been
+  copied already, so it is not brought over: call `pairWebPage` with a new
+  ticket, delete the bytes from the page's storage, and unpair the old key.
+  `LinkNode.startWithKey` still works in a page, with that weakness.
+- **The home puts the new pairing in the old one's place.** To the back end a page
+  that pairs anew is one device more, whether it moved to a key of its browser's
+  or the browser dropped that key. If nobody unpairs the old one, the list of
+  devices grows by one each time, and the old key, which someone may have copied,
+  still opens everything it did. So once a page has paired, unpair the device
+  that was this page until then: the one paired for the same page, from the same
+  origin, as the same person. `PeerSet::paired_as` says the last two of each
+  device, and its role; which page it is, the home knows from having issued the
+  ticket. Do it once the new key is paired, not before, or a page whose ticket ran
+  out is left with nothing. If the same person has that page in two browsers, ask
+  which one it replaces.
 
 `loadWebLibrary` imports the glue as a module of the page's own origin and
 evaluates no text as code, so the page can run under
@@ -248,9 +298,7 @@ Flutter fetches a fallback font from Google's font CDN. Either serve those
 fonts from the page's origin (set `fontFallbackBaseUrl` in
 `web/flutter_bootstrap.js` and copy the files the engine names next to the
 page; kuri-pub's front end does) or allow the CDN, which then learns when the
-page is used. Where the page keeps the key (local storage,
-IndexedDB) is the app's choice; whatever script runs on the page's origin can
-read either, which is why the page should be the only thing on its origin.
+page is used.
 
 ## 3. Choose the back end
 
@@ -546,7 +594,8 @@ keeps the back end's address. Two nodes that serve each other pair twice.
 page, needs a ticket with a temporary key: `Pairing::issue_with_key` on the
 back end, `pair browser` on the gateway. `node.pair` redeems it the same way,
 through a short-lived node bound to the temporary key, and pairs the node's
-own key. Such a ticket pairs from anywhere the relay reaches, so keep it
+own key; in a web page `pairWebPage` does, and pairs one that the browser makes
+and keeps. Such a ticket pairs from anywhere the relay reaches, so keep it
 short-lived, and in a link put it after the `#` and remove it from the
 address bar with `history.replaceState` once the page has read it. See
 [design.md](design.md#pairing-through-a-relay-tickets-with-a-temporary-key)
@@ -612,7 +661,8 @@ holds web pages: a page reaches a node only through a relay, and its browser
 writes the `Origin` header, which no script can change. It does not hold a
 native client that has the device's key, or its ticket before it is redeemed:
 that can write any `Origin` it likes to the relay, and a direct connection has
-none to check. So keep both as you would keep any other secret.
+none to check. So keep both as you would keep any other secret; a key that the
+browser keeps (step 2) is one no script can take.
 
 **A service's own client is paired as the service.** A back end that calls
 other back ends through the gateway pairs a client key with a ticket from
@@ -694,8 +744,9 @@ node's first call waits on its relay reconnect backoff. So a device that
 reaches its back end only through a relay pairs with a node that binds to no
 relay (pairing needs only its key to sign with; the short-lived node of the
 temporary key does the relay work), then builds its node with the relays of
-the address `pair` returned. `examples/web` does exactly this. Connecting
-first and pairing later is not tested, and not advised.
+the address `pair` returned. In a web page `pairWebPage` and `startInWebPage`
+keep to that order by themselves. Connecting first and pairing later is not
+tested, and not advised.
 
 **QR codes.** Any decoder works; the ticket's text uses only characters of the
 QR alphanumeric mode, and reading it back ignores case and whitespace. Accept
@@ -726,7 +777,9 @@ Kuri Link uses no relay unless you name one:
   or not at all.
 
 A node uses only the relays it started with; a back end behind a gateway also
-dials the gateway through the relays in the gateway's address. To reach a back
+dials the gateway through the relays in the gateway's address, and a web page's
+node (`startInWebPage`) reaches each back end through those in its address and
+takes none of its own. To reach a back
 end through the relays it names, start the node with them:
 `ticketBackEnd(ticket:).relays` before pairing, the stored address's `relays`
 after. To change relays, shut the node down and start it again from the same
@@ -753,11 +806,14 @@ The gateway can serve the home's relay itself: `--serve-relay ADDR` serves
 one on ADDR as plain HTTP, which carries the gateway and the devices and back
 ends paired with it, each only from where it lives, since it sees each
 connection's `Origin` header (see binding a device to a web page's origin,
-above). Put a TLS proxy in front of it, which a web page on `https://` needs
-to reach it, and give the proxy's `https://` address with `--relay`. The
-gateway says so at its start when ADDR is not a loopback address. A relay
-of your own that knows the `Origin` header asks `Pairing::relays` the same
-question.
+above). It carries a web page whose browser keeps its key too: the page
+connects as another key, and shows the relay a statement that this one speaks
+for the paired one. Put a TLS proxy in front of it, which a web page on
+`https://` needs to reach it, and give the proxy's `https://` address with
+`--relay`. The gateway says so at its start when ADDR is not a loopback address.
+A relay of your own that knows the `Origin` header asks `Pairing::relays` the
+same question, and `Statements::carried` about a key that is not paired itself
+but comes with a token.
 
 Or run `iroh-relay`. Next to a gateway, let the gateway decide whom it carries, so that a relay
 meant for one home carries that home alone. Start the gateway with
@@ -770,9 +826,10 @@ url = "http://127.0.0.1:3341/"
 
 The relay then carries the gateway, and the phones and back ends paired with
 it, and no one else. Pairing or unpairing a device needs no change to the
-relay's config. `iroh-relay` does not pass on a connection's `Origin`, so
-the gateway answers for every key as a native client's: a device bound to a
-web page's origin is never carried this way.
+relay's config. `iroh-relay` passes on neither a connection's `Origin` nor the
+statement a web page shows, so the gateway answers for every key as a native
+client's: neither a device bound to a web page's origin nor a page whose browser
+keeps its key is ever carried this way. Pages need `--serve-relay`.
 
 The relay sees only a key, never a ticket, so it does not carry a phone that
 is not paired yet. A phone therefore pairs over the home network, where it
