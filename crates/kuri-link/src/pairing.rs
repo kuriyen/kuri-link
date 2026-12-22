@@ -657,7 +657,8 @@ fn pairs_entries(ticket: &Outstanding) -> Vec<(Value, Value)> {
     }
 }
 
-/// A scope as the door hands it on: null for everything, else its rules.
+/// A scope as the door hands it on: null for everything, else its rules,
+/// none of them for nothing.
 fn scope_value(scope: &Scope) -> Value {
     if scope.is_all() {
         Value::Null
@@ -693,7 +694,11 @@ fn claimed_scope(claims: &Value) -> Result<Option<(Scope, Pairs)>, AppError> {
                 .map(|rule| rule.as_text().map(str::to_owned))
                 .collect::<Option<Vec<String>>>()
                 .ok_or_else(malformed)?;
-            Scope::only(rules).map_err(|_| malformed())?
+            if rules.is_empty() {
+                Scope::none()
+            } else {
+                Scope::only(rules).map_err(|_| malformed())?
+            }
         }
         _ => return Err(malformed()),
     };
@@ -1088,7 +1093,11 @@ mod tests {
             (text("scope"), Value::Array(vec![text("pub/get")])),
         ]);
         let bad = Value::Map(vec![(text("scope"), Value::Array(vec![text("a/b/c")]))]);
-        let empty = Value::Map(vec![(text("scope"), Value::Array(vec![]))]);
+        let nothing = Value::Map(vec![(text("scope"), Value::Array(vec![]))]);
+        assert_eq!(
+            claimed_scope(&nothing).unwrap(),
+            Some((Scope::none(), Pairs::Kept(None)))
+        );
         let two_persons = Value::Map(vec![
             (text("scope"), Value::Null),
             (text("person"), text("ana")),
@@ -1098,7 +1107,7 @@ mod tests {
             (text("scope"), Value::Null),
             (text("person"), text("Ana")),
         ]);
-        for claims in [none, twice, bad, empty, two_persons, bad_person, text("x")] {
+        for claims in [none, twice, bad, two_persons, bad_person, text("x")] {
             assert!(claimed_scope(&claims).is_err(), "{claims:?}");
         }
     }

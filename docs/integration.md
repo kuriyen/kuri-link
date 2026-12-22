@@ -496,9 +496,13 @@ pairs a page that may call those two methods of `pub` and nothing else, and
 read is the app's to say. A device in a scope still follows the address of
 an app its scope names. Redeeming another ticket replaces its scope, it is
 not merged: to give a device everything again, pair it with a ticket that
-has no scope (`--all-apps` on the gateway). The gateway's `pair phone` and
-`pair browser` take one or the other, `--app` or `--all-apps`, and refuse
-neither: a device is given every app only when someone says so.
+has no scope (`--all-apps` on the gateway). `Scope::none()` is nothing at all
+(`--nothing`): the device stays paired, as what it is, and is refused
+everything until it is given something, as when a person's last app is taken
+back. A peers file says it with `@scope:none`, since a key with no rules may
+use everything. The gateway's `pair phone` and `pair browser` take `--app`,
+`--all-apps` or `--nothing`, and refuse a line with none of them: a device is
+given every app only when someone says so.
 
 **A device can be paired as a person's.** Issue its ticket with
 `Pairing::issue_for` or `issue_with_key_for`, or on the gateway with

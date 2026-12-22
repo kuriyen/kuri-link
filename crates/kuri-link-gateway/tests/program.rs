@@ -607,6 +607,15 @@ async fn roles_and_services_reach_the_back_end() {
     );
     let what: What = echo.call_typed("what", &()).await.unwrap();
     assert_eq!(what, (some("ana"), some("setup"), None));
+    // Nothing at all: refused, still paired as it was, and given again.
+    assert_eq!(
+        command(&dir.0, &["scope", &id, "--nothing"]).unwrap(),
+        format!("the phone {id} may use nothing\n")
+    );
+    match echo.call_typed::<_, What>("what", &()).await {
+        Err(CallError::Fault(f)) => assert_eq!(f.code, FaultCode::Denied),
+        other => panic!("a device that may use nothing was served: {other:?}"),
+    }
     command(&dir.0, &["scope", &id, "--app", "echo"]).unwrap();
     let what: What = echo.call_typed("what", &()).await.unwrap();
     assert_eq!(what, (some("ana"), some("setup"), None));
@@ -633,10 +642,14 @@ async fn roles_and_services_reach_the_back_end() {
     ];
     let status = command(&dir.0, &["status"]).unwrap();
     assert!(lines.iter().all(|l| status.contains(l)), "{status}");
+    // Nothing stays nothing when the gateway starts again.
+    command(&dir.0, &["scope", &phone.id().to_string(), "--nothing"]).unwrap();
     gateway.stop();
     let (_gateway, _) = start(&dir.0);
     let status = command(&dir.0, &["status"]).unwrap();
-    assert!(lines.iter().all(|l| status.contains(l)), "{status}");
+    assert!(lines[1..].iter().all(|l| status.contains(l)), "{status}");
+    let nothing = format!("{} ana's app, may use nothing", phone.id());
+    assert!(status.contains(&nothing), "{status}");
 
     phone.shutdown().await;
     setup.shutdown().await;

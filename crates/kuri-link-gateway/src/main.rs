@@ -5,12 +5,12 @@
 //! kuri-link-gateway [--dir DIR] [--port PORT] [--bind ADDR] [--relay URL]...
 //!                   [--port-mapping] [--local-discovery] [--relay-access ADDR]
 //!                   [--serve-relay ADDR]
-//! kuri-link-gateway [--dir DIR] pair phone|browser (--app APP[/METHOD]]... | --all-apps) [--person NAME [--adult | --owner]] [--role ROLE] [--origin ORIGIN]
-//! kuri-link-gateway [--dir DIR] pair service NAME (--app APP[/METHOD]]... | --all-apps)
+//! kuri-link-gateway [--dir DIR] pair phone|browser (--app APP[/METHOD]]... | --all-apps | --nothing) [--person NAME [--adult | --owner]] [--role ROLE] [--origin ORIGIN]
+//! kuri-link-gateway [--dir DIR] pair service NAME (--app APP[/METHOD]]... | --all-apps | --nothing)
 //! kuri-link-gateway [--dir DIR] pair back-end
 //! kuri-link-gateway [--dir DIR] household [set NUMBER WORD...]
 //! kuri-link-gateway [--dir DIR] status
-//! kuri-link-gateway [--dir DIR] scope KEY (--app APP[/METHOD]]... | --all-apps)
+//! kuri-link-gateway [--dir DIR] scope KEY (--app APP[/METHOD]]... | --all-apps | --nothing)
 //! kuri-link-gateway [--dir DIR] ticket NAME
 //! kuri-link-gateway [--dir DIR] withdraw NAME
 //! kuri-link-gateway [--dir DIR] unpair KEY
@@ -89,7 +89,8 @@
 //! A phone or browser is paired with `--app`, or with `--all-apps` to let it
 //! use every app behind the gateway, now and later: nothing is granted
 //! without being named, so a device given more than it needs is a choice
-//! someone made, never a default. Which methods of an app only read is the
+//! someone made, never a default. `--nothing` pairs it for no app at all, to
+//! be given some later with `scope`. Which methods of an app only read is the
 //! app's to say; the gateway knows only names.
 //!
 //! `--person NAME` pairs the device as that person's: the gateway then tells
@@ -129,8 +130,8 @@
 //! the gateway. Its requests claim `{"service": NAME, "role": "service"}`,
 //! and never a person, so a back end that serves only one service, such as
 //! a home's accounts served only to its setup, can tell it from every
-//! device. NAME follows a person's rule. It takes `--app` or `--all-apps` as
-//! a phone does, and neither `--person` nor `--role`. A key paired as a
+//! device. NAME follows a person's rule. It takes `--app`, `--all-apps` or
+//! `--nothing` as a phone does, and neither `--person` nor `--role`. A key paired as a
 //! service stays that service's. In the phones file it is the word
 //! `@service:NAME`, and such a client is listed among the phones.
 //!
@@ -162,7 +163,7 @@
 //! `status` lists the apps that back ends registered and whether each is
 //! served now, then the paired phones, each with what it may use and whose
 //! it is, and back ends. `scope KEY` gives a phone already paired what
-//! `--app` or `--all-apps` names in place of what it had, from its next
+//! `--app`, `--all-apps` or `--nothing` names in place of what it had, from its next
 //! request, and leaves what it is paired as: how setup widens or narrows a
 //! person's devices without their pairing again. A key not paired is
 //! refused, never paired by it. `ticket NAME` says where the ticket of that
@@ -222,11 +223,11 @@ const USAGE: &str = "usage: kuri-link-gateway [--dir DIR] [--port PORT] [--bind 
                      [--relay URL]... [--port-mapping] [--local-discovery] \
                      [--relay-access ADDR] [--serve-relay ADDR]\n       \
                      kuri-link-gateway [--dir DIR] pair phone|browser \
-                     (--app APP[/METHOD]... | --all-apps) [--person NAME [--adult | --owner]] \
+                     (--app APP[/METHOD]... | --all-apps | --nothing) [--person NAME [--adult | --owner]] \
                      [--role ROLE] [--origin ORIGIN] | \
-                     pair service NAME (--app APP[/METHOD]... | --all-apps) | pair back-end | \
+                     pair service NAME (--app APP[/METHOD]... | --all-apps | --nothing) | pair back-end | \
                      household [set NUMBER WORD...] | status | \
-                     scope KEY (--app APP[/METHOD]... | --all-apps) | ticket NAME | \
+                     scope KEY (--app APP[/METHOD]... | --all-apps | --nothing) | ticket NAME | \
                      withdraw NAME | unpair KEY";
 
 #[tokio::main]
@@ -254,7 +255,7 @@ async fn run() -> Result<(), String> {
     let mut options = Options::default();
     let mut command = Vec::new();
     let mut scope = Vec::new();
-    let mut all_apps = false;
+    let mut whole = None;
     let mut person = None;
     let mut role = None;
     let mut member = None;
@@ -275,7 +276,11 @@ async fn run() -> Result<(), String> {
         match arg.as_str() {
             "--dir" => dir = Some(PathBuf::from(value()?)),
             "--app" => scope.push(value()?),
-            "--all-apps" => all_apps = true,
+            flag @ ("--all-apps" | "--nothing") => {
+                if whole.replace(flag.to_owned()).is_some() {
+                    return Err("give --all-apps or --nothing once, and not both".into());
+                }
+            }
             "--person" if person.is_some() => return Err("--person names one person".into()),
             "--person" => {
                 person = Some(Person::new(value()?).map_err(|e| format!("--person: {e}"))?)
@@ -336,9 +341,12 @@ async fn run() -> Result<(), String> {
         None => default_dir()?,
     };
     let words: Vec<&str> = command.iter().map(String::as_str).collect();
-    if (!scope.is_empty() || all_apps) && !matches!(words.first(), Some(&("pair" | "scope"))) {
+    if (!scope.is_empty() || whole.is_some()) && !matches!(words.first(), Some(&("pair" | "scope")))
+    {
         return Err(
-            "--app and --all-apps go with pair phone, pair browser, pair service or scope".into(),
+            "--app, --all-apps and --nothing go with pair phone, pair browser, pair service \
+             or scope"
+                .into(),
         );
     }
     if person.is_some() && !matches!(words.as_slice(), ["pair", "phone" | "browser"]) {
@@ -370,32 +378,21 @@ async fn run() -> Result<(), String> {
     match words.as_slice() {
         [] => serve(&dir, options).await,
         ["pair", "phone" | "browser" | "back-end"] | ["pair", "service", _] => {
-            if words[1] == "back-end" && (!scope.is_empty() || all_apps) {
+            if words[1] == "back-end" && (!scope.is_empty() || whole.is_some()) {
                 return Err("--app is for a phone or a browser; a back end serves apps".into());
             }
             if words[1] != "back-end" {
-                if all_apps && !scope.is_empty() {
-                    return Err("--all-apps is every app: give it or --app, not both".into());
-                }
-                if !all_apps && scope.is_empty() {
-                    return Err(format!(
-                        "name what the {} may use: --app APP or --app APP/METHOD, repeated, \
-                         or --all-apps for every app behind the gateway",
-                        words[1]
-                    ));
-                }
-            }
-            if !scope.is_empty() {
                 // Checked here as well, so a typo is reported before a ticket is issued.
-                Scope::only(scope.iter().cloned()).map_err(|e| format!("--app: {e}"))?;
+                named(whole.as_deref(), &scope).map_err(|e| format!("the {}: {e}", words[1]))?;
             }
             let mut line = command.join(" ");
             for rule in &scope {
                 line.push_str(" --app ");
                 line.push_str(rule);
             }
-            if all_apps {
-                line.push_str(" --all-apps");
+            if let Some(whole) = &whole {
+                line.push(' ');
+                line.push_str(whole);
             }
             if let Some(person) = &person {
                 line.push_str(" --person ");
@@ -438,23 +435,15 @@ async fn run() -> Result<(), String> {
         }
         ["scope", key] => {
             key.parse::<PeerId>().map_err(|e| format!("{key}: {e}"))?;
-            if all_apps == !scope.is_empty() {
-                return Err(
-                    "name what the phone may use from now on: --app APP or --app APP/METHOD, \
-                     repeated, or --all-apps"
-                        .into(),
-                );
-            }
-            if !scope.is_empty() {
-                Scope::only(scope.iter().cloned()).map_err(|e| format!("--app: {e}"))?;
-            }
+            named(whole.as_deref(), &scope)?;
             let mut line = format!("scope {key}");
             for rule in &scope {
                 line.push_str(" --app ");
                 line.push_str(rule);
             }
-            if all_apps {
-                line.push_str(" --all-apps");
+            if let Some(whole) = &whole {
+                line.push(' ');
+                line.push_str(whole);
             }
             print!("{}", ask(&dir, &line).await?);
             Ok(())
@@ -978,33 +967,47 @@ impl Home {
     }
 }
 
-/// What a `scope` line gives a phone already paired: `--app` words or
-/// `--all-apps`, as a `pair` line names them, and nothing else.
+/// The scope that `whole`, one of `--all-apps` and `--nothing`, or the rules
+/// of `--app` words name. One or the other is always said: a scope is never
+/// what is left when nothing was named.
+fn named<S: AsRef<str>>(whole: Option<&str>, rules: &[S]) -> Result<Scope, String> {
+    match (whole, rules) {
+        (Some("--all-apps"), []) => Ok(Scope::all()),
+        (Some("--nothing"), []) => Ok(Scope::none()),
+        (Some(whole), _) => Err(format!("{whole} stands alone: give it or --app, not both")),
+        (None, []) => Err(
+            "name what it may use: --app APP or --app APP/METHOD, repeated, --all-apps for \
+             every app behind the gateway, or --nothing"
+                .into(),
+        ),
+        (None, rules) => Scope::only(rules.iter().map(|r| r.as_ref().to_owned()))
+            .map_err(|e| format!("--app: {e}")),
+    }
+}
+
+/// What a `scope` line gives a phone already paired: `--app` words,
+/// `--all-apps` or `--nothing`, as a `pair` line names them, and nothing
+/// else.
 fn scope_of(words: &[&str]) -> Result<Scope, String> {
     let mut rules = Vec::new();
-    let mut all_apps = false;
+    let mut whole = None;
     let mut words = words.iter();
     while let Some(word) = words.next() {
-        match (*word, all_apps) {
-            ("--all-apps", false) => all_apps = true,
+        match (*word, whole) {
+            ("--all-apps" | "--nothing", None) => whole = Some(*word),
             ("--app", _) => rules.push(
                 *words
                     .next()
                     .ok_or("--app names an app, or an app's method")?,
             ),
-            _ => return Err("scope takes --app or --all-apps, and nothing else".into()),
+            _ => return Err("scope takes --app, --all-apps or --nothing, and no more".into()),
         }
     }
-    match (all_apps, rules.is_empty()) {
-        (true, true) => Ok(Scope::all()),
-        (false, false) => Scope::only(rules).map_err(|e| e.to_string()),
-        (true, false) => Err("--all-apps is every app: give it or --app, not both".into()),
-        (false, true) => Err("name what the phone may use: --app, or --all-apps".into()),
-    }
+    named(whole, &rules)
 }
 
 /// What a `pair` line gives the device: its scope, named by `--app` words
-/// or by `--all-apps`, never by leaving them out; and what it is paired as.
+/// or by `--all-apps` or `--nothing`, never by leaving them out; and what it is paired as.
 /// A phone or a browser is a device with the `--role` given, a preview one
 /// if none is, and `--person`'s if one is named. `service` pairs that
 /// service's client, which has no person and no role of a device's.
@@ -1013,15 +1016,15 @@ fn grant_of(
     service: Option<Person>,
 ) -> Result<(Scope, PairedAs, Option<Member>), String> {
     let mut rules = Vec::new();
-    let mut all_apps = false;
+    let mut whole = None;
     let mut person = None;
     let mut role = None;
     let mut origin = None;
     let mut member = None;
     let mut words = words.iter();
     while let Some(word) = words.next() {
-        if *word == "--all-apps" {
-            all_apps = true;
+        if matches!(*word, "--all-apps" | "--nothing") && whole.is_none() {
+            whole = Some(*word);
             continue;
         }
         if matches!(*word, "--adult" | "--owner") && member.is_none() && service.is_none() {
@@ -1046,12 +1049,7 @@ fn grant_of(
             _ => return Err(format!("unexpected {word:?} after pair")),
         }
     }
-    let scope = match (all_apps, rules.is_empty()) {
-        (true, true) => Scope::all(),
-        (false, false) => Scope::only(rules).map_err(|e| e.to_string())?,
-        (true, false) => return Err("--all-apps is every app: give it or --app, not both".into()),
-        (false, true) => return Err("name what the device may use: --app, or --all-apps".into()),
-    };
+    let scope = named(whole, &rules)?;
     let paired = match service {
         Some(name) => PairedAs::Service(name),
         None => PairedAs::Device {
@@ -1250,9 +1248,13 @@ mod grant_tests {
                 .to_string(),
             "only dot pub/get"
         );
+        assert_eq!(scope_of(&["--nothing"]).unwrap().to_string(), "nothing");
         for words in [
             &[][..],
             &["--app"][..],
+            &["--nothing", "--all-apps"][..],
+            &["--app", "pub", "--nothing"][..],
+            &["--nothing", "--app", "pub"][..],
             &["--all-apps", "--all-apps"][..],
             &["--app", "pub", "--all-apps"][..],
             &["--app", "pub", "--role", "preview"][..],
@@ -1318,6 +1320,10 @@ mod grant_tests {
         assert!(grant_of(&[], None).is_err());
         assert!(grant_of(&["--person", "ana"], None).is_err());
         assert!(grant_of(&["--app", "pub", "--all-apps"], None).is_err());
+        let (scope, paired, _) = grant_of(&["--nothing", "--role", "page"], None).unwrap();
+        assert!(scope.is_none() && paired == PairedAs::device(Role::Page, None));
+        assert!(grant_of(&["--nothing", "--app", "pub"], None).is_err());
+        assert!(grant_of(&["--nothing", "--all-apps"], None).is_err());
         assert!(grant_of(&["--app", "pub", "--role", "owner"], None).is_err());
     }
 

@@ -104,7 +104,17 @@ impl Scope {
         Scope { rules: None }
     }
 
-    /// Only what `rules` name, each `app` or `app/method`. At least one rule.
+    /// Nothing at all: a device that stays paired, as what it is, and may
+    /// use no application until its scope is changed.
+    pub fn none() -> Self {
+        Scope {
+            rules: Some(BTreeSet::new()),
+        }
+    }
+
+    /// Only what `rules` name, each `app` or `app/method`. At least one
+    /// rule, so that a list left empty by mistake is not read as a choice;
+    /// [`Scope::none`] is nothing.
     pub fn only<I, S>(rules: I) -> Result<Self, ScopeError>
     where
         I: IntoIterator<Item = S>,
@@ -129,7 +139,14 @@ impl Scope {
         self.rules.is_none()
     }
 
-    /// The rules, in a stable order; empty for everything.
+    /// Whether the scope is nothing.
+    pub fn is_none(&self) -> bool {
+        self.rules.as_ref().is_some_and(BTreeSet::is_empty)
+    }
+
+    /// The rules, in a stable order; empty for everything and for nothing,
+    /// which [`is_all`](Scope::is_all) and [`is_none`](Scope::is_none) tell
+    /// apart.
     pub fn rules(&self) -> impl Iterator<Item = &str> {
         self.rules.iter().flatten().map(String::as_str)
     }
@@ -152,11 +169,12 @@ impl Scope {
 }
 
 impl fmt::Display for Scope {
-    /// `all apps`, or `only` and the rules separated by spaces, which no
-    /// list of rules can be mistaken for.
+    /// `all apps`, `nothing`, or `only` and the rules separated by spaces,
+    /// which no list of rules can be mistaken for.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match &self.rules {
             None => f.write_str("all apps"),
+            Some(rules) if rules.is_empty() => f.write_str("nothing"),
             Some(rules) => {
                 f.write_str("only")?;
                 for rule in rules {
@@ -1070,6 +1088,9 @@ impl Inner {
                 text.push(' ');
                 text.push_str(rule);
             }
+            if scope.is_none() {
+                text.push_str(&format!(" {PERSON_MARK}{NOTHING_WORD}"));
+            }
             match self.holders.get(peer).unwrap_or(&PairedAs::preview()) {
                 PairedAs::Device {
                     role,
@@ -1105,11 +1126,15 @@ const ROLE_WORD: &str = "role:";
 const SERVICE_WORD: &str = "service:";
 /// What starts a device's web origin after the `@` in a peers file.
 const ORIGIN_WORD: &str = "origin:";
+/// What stands in a peers file, after the `@`, for a scope of nothing, since
+/// a line with no rules is a scope of everything.
+const NOTHING_WORD: &str = "scope:none";
 
 /// A peers file: each line a key, its rules, and words starting with `@`,
 /// which may stand anywhere after the key: at most one `@NAME` and one
 /// `@role:ROLE` and one `@origin:ORIGIN` for a device, or one
-/// `@service:NAME` alone. A device with
+/// `@service:NAME` alone; and `@scope:none` in place of rules, for a key
+/// that may use nothing. A device with
 /// no role is a [`Role::Preview`] one, as a file from before roles has.
 /// A node from before roles refuses a file that has them, rather than read
 /// a role or a service as a person's name.
@@ -1127,9 +1152,12 @@ fn parse(text: &str) -> io::Result<Parsed> {
             let (marked, rules): (Vec<&str>, Vec<&str>) =
                 words.partition(|word| word.starts_with(PERSON_MARK));
             let (mut person, mut role, mut service, mut origin) = (None, None, None, None);
+            let mut nothing = false;
             for word in marked {
                 let word = &word[PERSON_MARK.len_utf8()..];
-                if let Some(name) = word.strip_prefix(ROLE_WORD) {
+                if word == NOTHING_WORD {
+                    nothing = true;
+                } else if let Some(name) = word.strip_prefix(ROLE_WORD) {
                     let r = Role::from_str(name).map_err(|e| bad(&e.to_string()))?;
                     if role.replace(r).is_some() {
                         return Err(bad("more than one role"));
@@ -1166,7 +1194,11 @@ fn parse(text: &str) -> io::Result<Parsed> {
                 },
             };
             paired.check().map_err(|e| bad(&e.to_string()))?;
-            let scope = if rules.is_empty() {
+            let scope = if nothing && !rules.is_empty() {
+                return Err(bad("rules, and @scope:none, which is none"));
+            } else if nothing {
+                Scope::none()
+            } else if rules.is_empty() {
                 Scope::all()
             } else {
                 Scope::only(rules).map_err(|e| invalid(format!("peer {key}: {e}")))?
@@ -1255,6 +1287,39 @@ mod tests {
             assert!(Scope::only([rule]).is_err(), "{rule:?}");
         }
         assert!(Scope::only(Vec::<String>::new()).is_err());
+    }
+
+    /// Nothing is not everything, though neither has a rule: in the set, in
+    /// its file, and when it is read again.
+    #[test]
+    fn a_scope_of_nothing_is_kept_as_nothing() {
+        let none = Scope::none();
+        assert!(none.is_none() && !none.is_all() && !Scope::all().is_none());
+        assert!(!none.allows("pub", "get") && !none.allows("pub", crate::ADDR_METHOD));
+        assert_eq!(none.to_string(), "nothing");
+        assert!(narrower_or_equal(&none, &Scope::only(["pub"]).unwrap()));
+        assert!(!narrower_or_equal(&Scope::only(["pub"]).unwrap(), &none));
+
+        let dir = std::env::temp_dir().join(format!("kuri-link-nothing-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("peers");
+        let key = NodeKey::generate().public();
+        let page = PairedAs::device(Role::Page, Some(Person::new("ana").unwrap()));
+        let set = PeerSet::open(&path).unwrap();
+        set.insert_as(key, Scope::only(["pub/get"]).unwrap(), page.clone())
+            .unwrap();
+        assert!(set.rescope(key, Scope::none()).unwrap());
+        assert!(!set.allows(&key, "pub", "get"));
+        let set = PeerSet::open(&path).unwrap();
+        assert_eq!(set.scope(&key), Some(Scope::none()));
+        assert_eq!(set.paired_as(&key), Some(page), "still paired as it was");
+        assert!(!set.allows(&key, "pub", "get"));
+        assert!(set.rescope(key, Scope::only(["pub"]).unwrap()).unwrap());
+        let set = PeerSet::open(&path).unwrap();
+        assert!(set.allows(&key, "pub", "get"), "and given something again");
+        std::fs::write(&path, format!("{key} pub @scope:none\n")).unwrap();
+        assert!(PeerSet::open(&path).is_err(), "rules and none at once");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

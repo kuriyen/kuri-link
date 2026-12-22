@@ -26,11 +26,11 @@ published, so an app with a Flutter front end depends on a tag.
 **Before upgrading a gateway:**
 
 - **Going back needs a copy of the peers file.** Once 0.7.0 has written it,
-  the file can hold `@role:`, `@service:` and `@origin:` words, and 0.6.0
-  refuses to start on a file that has them. Copy the gateway's directory
-  first.
+  the file can hold `@role:`, `@service:`, `@origin:` and `@scope:` words,
+  and 0.6.0 refuses to start on a file that has them. Copy the gateway's
+  directory first.
 - **Scripts that pair a device must say what it may use:** `pair phone` and
-  `pair browser` are refused without `--app` or `--all-apps`.
+  `pair browser` are refused without `--app`, `--all-apps` or `--nothing`.
 
 - **A device is paired with a role, and a service's client as the service.**
   `Pairing::issue_as` and `issue_with_key_as` take a `PairedAs`: a device
@@ -83,6 +83,11 @@ published, so an app with a Flutter front end depends on a tag.
   gives a device already paired another scope, keeps what it is paired as,
   and refuses a key not paired rather than pair it. On the gateway,
   `scope KEY (--app ... | --all-apps)`.
+- **A scope can be nothing.** `Scope::none`, on the gateway `--nothing`,
+  keeps a device paired as what it is and refuses it every app, until
+  `rescope` gives it one: what a home's setup gives a device whose person
+  has no app left. In a peers file it is the word `@scope:none`; a key with
+  no rules may still use everything.
 - **The gateway can serve the home's relay itself.** `--serve-relay ADDR`
   serves one on ADDR, as plain HTTP for a TLS proxy to front, carrying
   what `--relay-access` would, each key only from where it lives.
