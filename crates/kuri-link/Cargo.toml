@@ -42,3 +42,5 @@ tokio = { workspace = true, features = ["io-util"] }
 iroh-relay.workspace = true
 rustls.workspace = true
 rcgen.workspace = true
+# To see all that is logged while a device speaks for its key.
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "registry", "std"] }

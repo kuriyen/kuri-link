@@ -5,11 +5,6 @@ use std::net::SocketAddr;
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::Duration;
-#[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
-use std::time::{Instant, SystemTime};
-
-#[cfg(all(target_family = "wasm", target_os = "unknown"))]
-use n0_future::time::{Instant, SystemTime};
 
 use ciborium::Value;
 #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
@@ -32,9 +27,14 @@ use crate::hooks::{AuthRequest, Authorizer, Caller, DenyAll, Origin, Waker};
 use crate::pairing::{Pairing, PAIR_APP};
 use crate::places::{Places, PER_DEVICE, PER_GATEWAY};
 use crate::portmap::{is_global, is_public, PortMapper};
+use crate::rt::{Instant, SystemTime};
 use crate::service::{from_value, to_value, AppError, Service};
+use crate::signer::Signer;
+use crate::speak::{Speaker, SPEAK_METHOD};
 use crate::standing::{AskedOnce, Request, Standing, WithPaired};
+use crate::statement::{Statements, SPEAKS};
 use crate::stream::{code_of, Duplex, STREAM_BROKEN};
+use crate::transport::{Speaking, Transport};
 use crate::uplink::{Registration, Uplink};
 use crate::wire::{
     read_frame, write_frame, Fault, FaultCode, Header, Op, Reply, WireError, DEFAULT_MAX_FRAME,
@@ -146,6 +146,12 @@ pub enum Error {
         /// The same, and more of it, for a person to read.
         reason: String,
     },
+    /// A gateway's relay does not carry this device, because the gateway has
+    /// not paired it, or has unpaired it since. Only a node with an
+    /// [`identity`](NodeBuilder::identity) is told so; its calls fail with the
+    /// same fault.
+    #[error("{peer} does not admit this device: {fault}")]
+    Refused { peer: String, fault: Fault },
 }
 
 /// What went wrong when a peer was dialed. More cases may come, so a `match`
@@ -196,6 +202,9 @@ type Served = (Arc<str>, Target, Arc<dyn Authorizer>);
 /// Configures and binds a [`Node`].
 pub struct NodeBuilder {
     key: Option<NodeKey>,
+    /// What signs for a node that never holds its own key.
+    identity: Option<Arc<dyn Signer>>,
+    statement_time: Duration,
     relays: Relays,
     bind: Option<SocketAddr>,
     port: Option<u16>,
@@ -218,6 +227,8 @@ impl Default for NodeBuilder {
     fn default() -> Self {
         NodeBuilder {
             key: None,
+            identity: None,
+            statement_time: SPEAKS,
             relays: Relays::None,
             bind: None,
             port: None,
@@ -242,6 +253,42 @@ impl NodeBuilder {
     /// node is reachable only for this process's lifetime.
     pub fn secret_key(mut self, key: NodeKey) -> Self {
         self.key = Some(key);
+        self
+    }
+
+    /// Makes the node the device that `signer` signs for, without ever giving
+    /// the node that key: for a web page, whose browser keeps the key and
+    /// gives it to no one.
+    ///
+    /// The node connects as a transport key that it makes for itself, keeps
+    /// in memory only and never shows, and says on each connection, with a
+    /// statement `signer` signs, that this key speaks for the device's. To the
+    /// back end the requests are then the device's, with the scope and the
+    /// claims it was paired with, for as long as it is paired. The node goes
+    /// on saying so while the connection is in use, and streams on it run on
+    /// undisturbed. A back end or gateway older than statements refuses it.
+    ///
+    /// Such a node only connects, and pairs ([`Node::pair`]) with a ticket
+    /// that has a temporary key. It serves nothing, and takes no key, port or
+    /// router's mapping of its own. Nor does it take relays: it reaches each
+    /// back end through those in that back end's address, and shows them a
+    /// statement made for that back end. A relay that carries only paired keys
+    /// asks [`Statements`](crate::Statements) about it, as the relay that a
+    /// gateway serves itself does.
+    pub fn identity(mut self, signer: impl Signer) -> Self {
+        self.identity = Some(Arc::new(signer));
+        self
+    }
+
+    /// How long each statement holds that the node says on a connection to
+    /// speak for its [`identity`](NodeBuilder::identity): from two seconds up
+    /// to ten minutes, which it is by default. This is how long a connection
+    /// can outlive the page that opened it, in a thief's hands too. The node
+    /// says another at half of it, so with less than about four minutes a page
+    /// in the background, where a browser may hold timers back for a minute,
+    /// can lose its connections. The next request then makes another.
+    pub fn statement_time(mut self, time: Duration) -> Self {
+        self.statement_time = time.clamp(Duration::from_secs(2), SPEAKS);
         self
     }
 
@@ -411,6 +458,36 @@ impl NodeBuilder {
     }
 
     pub async fn bind(self) -> Result<Node, Error> {
+        if let Some(signer) = self.identity {
+            let serves = !self.apps.is_empty()
+                || self.pairing.is_some()
+                || self.gateway.is_some()
+                || self.behind.is_some();
+            let own = self.key.is_some()
+                || !matches!(self.relays, Relays::None)
+                || self.port.is_some()
+                || self.port_mapping
+                || self.local_discovery;
+            if serves || own {
+                return Err(Error::Bind(
+                    "a node with an identity that only signs serves nothing, and takes no key, \
+                     relays, port, port mapping or local discovery of its own"
+                        .into(),
+                ));
+            }
+            let speaking = Speaking::new(signer, self.statement_time, self.bind, self.max_frame);
+            return Ok(Node {
+                transport: Transport::Speaking(Arc::new(speaking)),
+                router: None,
+                acceptor: None,
+                uplink: None,
+                mapper: None,
+                unmapped: "the node only connects",
+                iroh_maps: false,
+                waker: self.waker,
+                max_frame: self.max_frame,
+            });
+        }
         if self.behind.is_some() && (self.gateway.is_some() || self.pairing.is_some()) {
             return Err(Error::Bind(
                 "a node behind a gateway pairs no devices and is no gateway itself; \
@@ -621,6 +698,7 @@ impl NodeBuilder {
         let (mut router, mut acceptor) = (None, None);
         if serves {
             let own = own_addr(&endpoint, configured_relays);
+            let statements = Statements::new(PeerId::from_iroh(endpoint.id()));
             let handlers: Vec<AppHandler> = apps
                 .into_iter()
                 .map(|(app, target, authorizer)| AppHandler {
@@ -628,6 +706,7 @@ impl NodeBuilder {
                     target,
                     authorizer,
                     own: own.clone(),
+                    statements: statements.clone(),
                     max_frame,
                     max_streams,
                 })
@@ -640,6 +719,7 @@ impl NodeBuilder {
                         target: Target::Forward(gateway.clone()),
                         authorizer,
                         own,
+                        statements,
                         max_frame,
                         max_streams,
                     };
@@ -671,7 +751,7 @@ impl NodeBuilder {
         });
 
         Ok(Node {
-            endpoint,
+            transport: Transport::Own(endpoint),
             router,
             acceptor,
             uplink,
@@ -687,7 +767,7 @@ impl NodeBuilder {
 /// One iroh endpoint, serving zero or more applications.
 #[derive(Debug)]
 pub struct Node {
-    endpoint: Endpoint,
+    transport: Transport,
     router: Option<Router>,
     /// Accepts a gateway's connections, in place of a router.
     acceptor: Option<Acceptor>,
@@ -714,23 +794,27 @@ impl Node {
         NodeBuilder::default()
     }
 
-    /// The public key peers dial.
+    /// The public key peers dial, and the one a back end pairs. Of a node with
+    /// an [`identity`](NodeBuilder::identity), that identity: no peer dials it.
     pub fn id(&self) -> PeerId {
-        PeerId::from_iroh(self.endpoint.id())
+        self.transport.id()
     }
 
-    /// This node's secret key, for signing on its behalf.
-    pub(crate) fn key(&self) -> NodeKey {
-        NodeKey::from_iroh(self.endpoint.secret_key().clone())
+    pub(crate) fn transport(&self) -> &Transport {
+        &self.transport
     }
 
     /// Everything iroh currently knows about how to reach this node. On
     /// Fuchsia, without the device's own addresses that replies would not
-    /// leave from; see `reply_addr`.
+    /// leave from; see `reply_addr`. Only the key for a node with an
+    /// [`identity`](NodeBuilder::identity), which no peer dials.
     pub fn addr(&self) -> PeerAddr {
-        let addr = self.endpoint.addr();
+        let Some(endpoint) = self.transport.own() else {
+            return PeerAddr::new(self.id());
+        };
+        let addr = endpoint.addr();
         #[cfg(target_os = "fuchsia")]
-        let addr = crate::reply_addr::dialable(addr, &self.endpoint.bound_sockets());
+        let addr = crate::reply_addr::dialable(addr, &endpoint.bound_sockets());
         PeerAddr::from_iroh(&addr)
     }
 
@@ -743,7 +827,11 @@ impl Node {
         #[cfg(all(target_family = "wasm", target_os = "unknown"))]
         let sockets: Vec<SocketAddr> = Vec::new();
         #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
-        let sockets = self.endpoint.bound_sockets();
+        let sockets = self
+            .transport
+            .own()
+            .map(|endpoint| endpoint.bound_sockets())
+            .unwrap_or_default();
         let mut addr = PeerAddr::new(self.id());
         for socket in sockets.into_iter().filter(|s| !s.ip().is_unspecified()) {
             addr = addr.with_addr(socket);
@@ -769,17 +857,20 @@ impl Node {
         if let Some(external) = mapped.as_ref().ok().filter(|a| is_public(a)) {
             return Reach::Public(*external);
         }
+        let Some(endpoint) = self.transport.own() else {
+            return Reach::Unmapped(self.unmapped.to_owned());
+        };
         #[cfg(not(target_os = "fuchsia"))]
         let own_public = |addr: &iroh::EndpointAddr| addr.ip_addrs().copied().find(is_public);
         // On Fuchsia, only an address replies leave from; see reply_addr.
         #[cfg(target_os = "fuchsia")]
         let own_public = |addr: &iroh::EndpointAddr| {
-            crate::reply_addr::dialable(addr.clone(), &self.endpoint.bound_sockets())
+            crate::reply_addr::dialable(addr.clone(), &endpoint.bound_sockets())
                 .ip_addrs()
                 .copied()
                 .find(is_public)
         };
-        let mut watch = self.endpoint.watch_addr();
+        let mut watch = endpoint.watch_addr();
         if self.iroh_maps {
             // iroh's mapping, if the router grants one, shows up among the
             // node's addresses.
@@ -819,10 +910,12 @@ impl Node {
     /// up by then, while this side cannot tell until a request goes unheard.
     pub async fn connect(&self, addr: impl Into<PeerAddr>, app: &str) -> Result<Client, Error> {
         let addr = addr.into();
-        let options = ConnectOptions::new();
-        let conn = dial(&self.endpoint, &addr, app, self.waker.as_deref(), options).await?;
+        let conn = self
+            .transport
+            .dial(&addr, app, self.waker.as_deref())
+            .await?;
         let remote = Arc::new(Remote {
-            endpoint: self.endpoint.clone(),
+            transport: self.transport.clone(),
             id: addr.id,
             addr: watch::Sender::new(addr),
             app: app.to_owned(),
@@ -845,7 +938,7 @@ impl Node {
     /// network, call it from the platform's network callback; elsewhere iroh
     /// notices by itself. Calling it when nothing changed does no harm.
     pub async fn network_change(&self) {
-        self.endpoint.network_change().await;
+        self.transport.network_change().await;
     }
 
     /// Where this node stands with its gateway, as it changes: `None` unless
@@ -871,7 +964,7 @@ impl Node {
     /// serves notices by itself; one that only connects finds out from its
     /// failing connections.
     pub fn closed(&self) -> impl std::future::Future<Output = ()> + Send + 'static {
-        self.endpoint.closed()
+        self.transport.closed()
     }
 
     /// Stops serving, asks the router to stop forwarding the node's port, and
@@ -886,7 +979,7 @@ impl Node {
                 let _ = router.shutdown().await;
             }
             (None, Some(acceptor)) => acceptor.shutdown().await,
-            (None, None) => self.endpoint.close().await,
+            (None, None) => self.transport.close().await,
         }
     }
 }
@@ -1013,7 +1106,7 @@ enum Inner {
 /// A back end on a peer: the connection to it, and what it takes to dial
 /// again once that connection is lost.
 struct Remote {
-    endpoint: Endpoint,
+    transport: Transport,
     id: PeerId,
     /// The peer's address as last known: what it was dialed with, until the
     /// peer tells of a change. Dialed again from here.
@@ -1040,7 +1133,7 @@ impl Remote {
     /// was lost, or heard nothing from the peer for [`STALE`]. A request
     /// already under way when its connection is lost fails instead of being
     /// sent again, since it may have taken effect.
-    async fn connection(&self) -> Result<Connection, Error> {
+    async fn connection(&self) -> Result<Connection, CallError> {
         let (conn, fresh) = {
             let link = lock(&self.link);
             (link.conn.clone(), link.hearing.fresh(now()))
@@ -1063,15 +1156,15 @@ impl Remote {
             return Ok(conn);
         }
         let addr = self.addr.borrow().clone();
-        let waker = self.waker.as_deref();
-        let conn = dial(
-            &self.endpoint,
-            &addr,
-            &self.app,
-            waker,
-            ConnectOptions::new(),
-        )
-        .await?;
+        let conn = self
+            .transport
+            .dial(&addr, &self.app, self.waker.as_deref())
+            .await
+            .map_err(|e| match e {
+                // What the request itself would have been told.
+                Error::Refused { fault, .. } => CallError::Fault(fault),
+                e => CallError::Connect(e),
+            })?;
         *lock(&self.link) = Link::new(conn.clone());
         Ok(conn)
     }
@@ -1125,7 +1218,7 @@ impl Remote {
 /// peer for [`SILENCE`] meanwhile. Then the connection is closed, so that the
 /// next request dials again, and this one fails rather than being sent again,
 /// since it may have reached the peer before the peer went quiet.
-async fn unless_silent<T>(
+pub(crate) async fn unless_silent<T>(
     conn: &Connection,
     request: impl std::future::Future<Output = Result<T, WireError>>,
 ) -> Result<T, WireError> {
@@ -1250,13 +1343,13 @@ impl Hearing {
 }
 
 /// The time from `then` to `now`, the longer of the two clocks' answers.
-fn since(then: (Instant, SystemTime), now: (Instant, SystemTime)) -> Duration {
+pub(crate) fn since(then: (Instant, SystemTime), now: (Instant, SystemTime)) -> Duration {
     let monotonic = now.0.saturating_duration_since(then.0);
     let wall = now.1.duration_since(then.1).unwrap_or_default();
     monotonic.max(wall)
 }
 
-fn now() -> (Instant, SystemTime) {
+pub(crate) fn now() -> (Instant, SystemTime) {
     (Instant::now(), SystemTime::now())
 }
 
@@ -1428,7 +1521,7 @@ impl Client {
 
     /// The connection for a request to a remote back end, which also starts
     /// reading the back end's address updates there.
-    async fn connection(&self, remote: &Arc<Remote>) -> Result<Connection, Error> {
+    async fn connection(&self, remote: &Arc<Remote>) -> Result<Connection, CallError> {
         let conn = remote.connection().await?;
         remote.follow(&conn, self.header(Op::Open, ADDR_METHOD, Value::Null));
         Ok(conn)
@@ -1582,6 +1675,8 @@ pub(crate) struct AppHandler {
     pub(crate) authorizer: Arc<dyn Authorizer>,
     /// This node's address, for [`ADDR_METHOD`].
     pub(crate) own: watch::Receiver<PeerAddr>,
+    /// The statements this node takes, for [`SPEAK_METHOD`].
+    pub(crate) statements: Statements,
     pub(crate) max_frame: usize,
     pub(crate) max_streams: u32,
 }
@@ -1646,14 +1741,18 @@ impl std::fmt::Debug for AppHandler {
 
 impl ProtocolHandler for AppHandler {
     async fn accept(&self, conn: Connection) -> Result<(), AcceptError> {
-        let peer = PeerId::from_iroh(conn.remote_id());
+        let transport = PeerId::from_iroh(conn.remote_id());
+        let speaker = Speaker::new(self.statements.clone(), transport);
         let places = Arc::new(Places::new(self.max_streams));
         while let Ok((send, recv)) = conn.accept_bi().await {
             let this = self.clone();
-            let (conn, places) = (conn.clone(), places.clone());
+            let (conn, places, speaker) = (conn.clone(), places.clone(), speaker.clone());
             n0_future::task::spawn(async move {
-                if let Err(e) = this.serve_stream(peer, &conn, &places, send, recv).await {
-                    tracing::debug!(app = %this.app, peer = %peer.fmt_short(), error = %e, "request failed");
+                if let Err(e) = this
+                    .serve_stream(&speaker, &conn, &places, send, recv)
+                    .await
+                {
+                    tracing::debug!(app = %this.app, peer = %transport.fmt_short(), error = %e, "request failed");
                 }
             });
         }
@@ -1664,7 +1763,7 @@ impl ProtocolHandler for AppHandler {
 impl AppHandler {
     async fn serve_stream(
         &self,
-        peer: PeerId,
+        speaker: &Arc<Speaker>,
         conn: &Connection,
         places: &Places,
         mut send: iroh::endpoint::SendStream,
@@ -1675,6 +1774,15 @@ impl AppHandler {
             return Ok(());
         };
 
+        // At a door, where a key pairs or registers itself, no key speaks for
+        // another.
+        let door = matches!(self.target, Target::Door(..)) || &*self.app == PAIR_APP;
+        if header.op == Op::Open && header.method == SPEAK_METHOD && !door {
+            return speaker.hear(conn, header.args, send, recv, max).await;
+        }
+        let Some(peer) = speaker.peer(conn) else {
+            return Ok(());
+        };
         let request = AuthRequest {
             peer,
             app: &self.app,
@@ -2038,7 +2146,7 @@ mod tests {
             .bind()
             .await
             .unwrap();
-        let sockets = node.endpoint.bound_sockets();
+        let sockets = node.transport.own().unwrap().bound_sockets();
         assert_eq!(sockets.len(), 1, "bound {sockets:?}");
         assert_eq!(sockets[0].ip(), std::net::Ipv4Addr::LOCALHOST);
         node.shutdown().await;
@@ -2058,7 +2166,7 @@ mod tests {
             .bind()
             .await
             .unwrap();
-        let sockets = node.endpoint.bound_sockets();
+        let sockets = node.transport.own().unwrap().bound_sockets();
         assert!(
             sockets
                 .iter()
@@ -2120,7 +2228,14 @@ mod tests {
     #[tokio::test]
     async fn a_node_uses_mdns_only_when_told_to() {
         // On every interface, where mDNS would run.
-        let mdns = |node: &Node| node.endpoint.address_lookup().unwrap().len();
+        let mdns = |node: &Node| {
+            node.transport
+                .own()
+                .unwrap()
+                .address_lookup()
+                .unwrap()
+                .len()
+        };
         let node = Node::builder()
             .serve("echo", crate::Methods::new())
             .bind()

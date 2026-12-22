@@ -32,6 +32,8 @@ use crate::node::{CallError, Error, Node, Relays};
 use crate::peers::PeerSet;
 use crate::peers::{not_paired, PairedAs, Person, Role, Scope, WebOrigin};
 use crate::service::{AppError, Service};
+use crate::signer::SignError;
+use crate::transport::Transport;
 use crate::BoxFuture;
 
 /// The application a node with pairing serves for redeeming tickets (ALPN
@@ -953,6 +955,18 @@ pub enum PairError {
     /// request failed on the way.
     #[error("pairing: {0}")]
     Call(#[from] CallError),
+    /// This node's [`identity`](crate::NodeBuilder::identity) could not sign.
+    #[error(transparent)]
+    Signing(#[from] SignError),
+    /// The ticket has no temporary key, and a node with an
+    /// [`identity`](crate::NodeBuilder::identity) pairs only by one: an
+    /// ordinary ticket pairs the key that a device connects as, which is no
+    /// long-term one here. The ticket was not presented, and is still good.
+    #[error(
+        "this ticket is for a device that connects as its own key; a web page pairs with a \
+         ticket for a browser, which carries a temporary key"
+    )]
+    NoTemporaryKey,
 }
 
 impl Node {
@@ -976,22 +990,20 @@ impl Node {
         ticket: &Ticket,
         temporary: &NodeKey,
     ) -> Result<PeerAddr, PairError> {
-        let me = self.key();
+        let me = self.transport().signer();
         let message = pair_key_message(
             &ticket.addr.id,
             &temporary.public(),
             ticket.token.as_bytes(),
-            &me.public(),
+            &me.id(),
         );
+        let signature = me.sign(&message).await?;
         let args = Value::Map(vec![
             (
                 Value::Text("key".into()),
-                Value::Bytes(me.public().as_bytes().to_vec()),
+                Value::Bytes(me.id().as_bytes().to_vec()),
             ),
-            (
-                Value::Text("sig".into()),
-                Value::Bytes(me.sign(&message).to_vec()),
-            ),
+            (Value::Text("sig".into()), Value::Bytes(signature.to_vec())),
         ]);
         let relays = &ticket.addr.relays;
         let door = Node::builder()
@@ -1032,6 +1044,9 @@ impl Node {
     }
 
     async fn redeem(&self, ticket: &Ticket, door: &str) -> Result<PeerAddr, PairError> {
+        if matches!(self.transport(), Transport::Speaking(_)) {
+            return Err(PairError::NoTemporaryKey);
+        }
         let client = self
             .connect(ticket.addr.clone(), door)
             .await?

@@ -58,8 +58,12 @@ mod relay_tls;
 mod reply_addr;
 mod rt;
 mod service;
+mod signer;
+mod speak;
 mod standing;
+mod statement;
 mod stream;
+mod transport;
 mod uplink;
 mod wire;
 
@@ -91,6 +95,9 @@ pub use peers::{
     WebOrigin, WebOriginError, MAX_PERSON, PERSON_MARK, ROLES,
 };
 pub use service::{from_value, to_value, AppError, Methods, OpenHandler, Service};
+pub use signer::{SignError, Signer};
+pub use speak::SPEAK_METHOD;
+pub use statement::{NotTaken, Statements};
 pub use stream::{
     Duplex, RecvHalf, SendHalf, StreamError, STREAM_BROKEN, STREAM_CLAIMS_CHANGED, STREAM_DENIED,
     STREAM_DROPPED, STREAM_FAILED,
