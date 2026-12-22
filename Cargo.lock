@@ -1969,6 +1969,7 @@ dependencies = [
  "iroh",
  "iroh-mdns-address-lookup",
  "iroh-relay",
+ "js-sys",
  "n0-future",
  "netwatch",
  "rcgen",
@@ -1979,6 +1980,9 @@ dependencies = [
  "tokio",
  "tracing",
  "tracing-subscriber",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "web-sys",
 ]
 
 [[package]]

@@ -65,6 +65,8 @@ mod statement;
 mod stream;
 mod transport;
 mod uplink;
+#[cfg(all(target_family = "wasm", target_os = "unknown"))]
+mod web_key;
 mod wire;
 
 use std::future::Future;
@@ -103,6 +105,8 @@ pub use stream::{
     STREAM_DROPPED, STREAM_FAILED,
 };
 pub use uplink::Registration;
+#[cfg(all(target_family = "wasm", target_os = "unknown"))]
+pub use web_key::{WebKey, WebKeyError};
 pub use wire::{Fault, FaultCode, WireError, DEFAULT_MAX_FRAME, WIRE_VERSION};
 
 /// A boxed, sendable future — the return type of the hook and service traits.

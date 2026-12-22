@@ -32,6 +32,27 @@ igd-next.workspace = true
 iroh-mdns-address-lookup.workspace = true
 netwatch.workspace = true
 
+# The browser's own keys and storage (src/web_key.rs). iroh already brings
+# these crates in there.
+[target.'cfg(all(target_family = "wasm", target_os = "unknown"))'.dependencies]
+js-sys = "0.3"
+wasm-bindgen = "0.2"
+wasm-bindgen-futures = "0.4"
+web-sys = { version = "0.3", features = [
+    "Crypto",
+    "CryptoKey",
+    "DomException",
+    "Event",
+    "IdbDatabase",
+    "IdbFactory",
+    "IdbObjectStore",
+    "IdbOpenDbRequest",
+    "IdbRequest",
+    "IdbTransaction",
+    "IdbTransactionMode",
+    "SubtleCrypto",
+] }
+
 # Checking relay certificates before the system has set its clock
 # (src/relay_tls.rs).
 [target.'cfg(target_os = "fuchsia")'.dependencies]
