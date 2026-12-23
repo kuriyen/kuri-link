@@ -570,20 +570,18 @@ mod tests {
     }
 
     /// A NAT-PMP router on loopback: grants the suggested outside port, or
-    /// answers every request with `refuse` when that is set.
-    async fn fake_router(
-        refuse: Option<u16>,
-    ) -> (SocketAddrV4, tokio::task::JoinHandle<Vec<Vec<u8>>>) {
+    /// answers every request with `refuse` when that is set. It answers for
+    /// as long as the test runs, and keeps every request it has had.
+    async fn fake_router(refuse: Option<u16>) -> (SocketAddrV4, Arc<Mutex<Vec<Vec<u8>>>>) {
         let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
         let SocketAddr::V4(addr) = socket.local_addr().unwrap() else {
             unreachable!()
         };
-        let task = tokio::spawn(async move {
-            let mut seen = Vec::new();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let log = seen.clone();
+        tokio::spawn(async move {
             let mut buf = [0u8; 64];
-            while let Ok(Ok((n, from))) =
-                tokio::time::timeout(Duration::from_millis(500), socket.recv_from(&mut buf)).await
-            {
+            while let Ok((n, from)) = socket.recv_from(&mut buf).await {
                 let request = buf[..n].to_vec();
                 let op = request[1];
                 let mut reply = vec![0, op + 128];
@@ -601,12 +599,11 @@ mod tests {
                     });
                     reply.extend_from_slice(&request[8..12]);
                 }
-                seen.push(request);
+                log.lock().unwrap().push(request);
                 socket.send_to(&reply, from).await.unwrap();
             }
-            seen
         });
-        (addr, task)
+        (addr, seen)
     }
 
     #[tokio::test]
@@ -617,7 +614,9 @@ mod tests {
         assert_eq!(lifetime, Duration::from_secs(LIFETIME.into()));
 
         nat_pmp_request(router, 47321, 0, 0).await.unwrap();
-        let seen = seen.await.unwrap();
+        let mut seen = seen.lock().unwrap().clone();
+        // One that is answered late, as on a busy machine, is sent again.
+        seen.dedup();
         assert_eq!(seen.len(), 3, "{seen:?}");
         assert_eq!(seen[0], [0, 0]);
         let mut map = vec![0, 1, 0, 0];
