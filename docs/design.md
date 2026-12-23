@@ -662,6 +662,7 @@ does not find the gateway until its address is given again.
 | `Pairing` | off | let devices join by one-time ticket |
 | `Relays` | `None` | which relays may carry traffic |
 | `port` | random | the port a back end keeps, so its public address survives restarts |
+| `external_addr` | none | an address others reach the node at and it cannot see, as that of the machine its container runs on |
 | `port_mapping` | off | ask the home router to forward the port: an inbound port into the home |
 | `local_discovery` | off | announce and look up nodes on the local network (mDNS): seen by everyone on it |
 | `Waker` | none | wake a sleeping back end before one retry |

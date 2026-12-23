@@ -268,3 +268,24 @@ async fn a_method_name_reserved_for_kuri_link_cannot_be_served() {
     client_node.shutdown().await;
     server.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_address_given_from_outside_is_one_that_can_be_dialed() {
+    let with = |addr: &str| {
+        Node::builder()
+            .relays(Relays::None)
+            .bind_addr(loopback())
+            .external_addr(addr.parse().unwrap())
+            .bind()
+    };
+    for wrong in ["0.0.0.0:4433", "[::]:4433", "192.0.2.7:0", "224.0.0.1:4433"] {
+        assert!(with(wrong).await.is_err(), "{wrong}");
+    }
+    let node = with("192.0.2.7:4433").await.unwrap();
+    let listed = node.addr().addrs;
+    assert!(
+        listed.contains(&"192.0.2.7:4433".parse().unwrap()),
+        "{listed:?}"
+    );
+    node.shutdown().await;
+}

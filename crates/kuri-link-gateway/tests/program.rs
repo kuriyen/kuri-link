@@ -1126,6 +1126,53 @@ async fn the_gateway_listens_on_one_address_when_told() {
     phone.shutdown().await;
 }
 
+/// As in a container, whose machine publishes the gateway's port.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_phone_reaches_the_gateway_at_an_address_only_its_owner_knows() {
+    let outside = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let published = outside.local_addr().unwrap();
+    let dir = Scratch::new();
+    let args = ["--bind", "127.0.0.1", "--address", &published.to_string()];
+    let (_gateway, ready) = start_with(&dir.0, &args);
+    let port: u16 = ready.rsplit(' ').next().unwrap().parse().unwrap();
+    let inside = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    inside.connect(("127.0.0.1", port)).await.unwrap();
+    tokio::spawn(async move {
+        let (mut up, mut down, mut phone) = (vec![0; 65536], vec![0; 65536], None);
+        loop {
+            tokio::select! {
+                Ok((n, from)) = outside.recv_from(&mut up) => {
+                    phone = Some(from);
+                    let _ = inside.send(&up[..n]).await;
+                }
+                Ok(n) = inside.recv(&mut down) => {
+                    if let Some(phone) = phone {
+                        let _ = outside.send_to(&down[..n], phone).await;
+                    }
+                }
+            }
+        }
+    });
+
+    let status = command(&dir.0, &["status"]).unwrap();
+    assert!(
+        status.contains(&format!("address {published}\n")),
+        "{status}"
+    );
+    let mut ticket = ticket(&dir.0, "phone");
+    assert!(ticket.addr.addrs.contains(&published));
+    // Of all it names, the phone's network leads only to that one.
+    ticket.addr.addrs.retain(|a| *a == published);
+    let phone = Node::builder()
+        .relays(Relays::None)
+        .bind_addr("127.0.0.1:0".parse().unwrap())
+        .bind()
+        .await
+        .unwrap();
+    phone.pair(&ticket).await.expect("the phone pairs there");
+    phone.shutdown().await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn the_gateway_tells_its_relay_to_carry_what_is_paired_and_nothing_else() {
     let dir = Scratch::new();

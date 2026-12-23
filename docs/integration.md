@@ -495,6 +495,15 @@ board, a Khadas VIM3; see the platform table.
   address where it has one. A node bound to every interface publishes only
   those. One bound with `bind_addr` to an address of its own sends from it.
 
+### In a container
+
+A node lists the addresses of the interfaces it sees, and in a container those
+are the container's: another machine cannot dial them. Publish its UDP port, and
+give the node the machine's address and that port with
+`NodeBuilder::external_addr`, or the gateway with `--address ADDR:PORT`. Keep
+the port with `NodeBuilder::port`, so that what is published goes on leading to
+it.
+
 ### From outside the home
 
 By default a back end opens no port on the home router, so a device away

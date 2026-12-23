@@ -23,6 +23,12 @@ published, so an app with a Flutter front end depends on a tag.
 
 ## Unreleased
 
+- **A gateway in a container can say where it is reached.** It sees only the
+  address it has among the containers, and that leads nowhere from another
+  machine. `--address ADDR:PORT`, once for each, names the machine's and the
+  port it publishes; tickets carry it, and so does what paired devices and back
+  ends are told. In Rust, `NodeBuilder::external_addr`.
+
 ## 0.9.0 — 2026-12-23
 
 - **A back end's short timeout is its uplink's alone.** A node behind a

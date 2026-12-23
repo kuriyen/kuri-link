@@ -2,8 +2,8 @@
 //! end behind it, and the back ends dial out to it and listen for nothing.
 //!
 //! ```text
-//! kuri-link-gateway [--dir DIR] [--port PORT] [--bind ADDR] [--relay URL]...
-//!                   [--port-mapping] [--local-discovery] [--relay-access ADDR]
+//! kuri-link-gateway [--dir DIR] [--port PORT] [--bind ADDR] [--address ADDR:PORT]...
+//!                   [--relay URL]... [--port-mapping] [--local-discovery] [--relay-access ADDR]
 //!                   [--serve-relay ADDR]
 //! kuri-link-gateway [--dir DIR] pair phone|browser (--app APP[/METHOD]]... | --all-apps | --nothing) [--person NAME [--adult | --owner]] [--role ROLE] [--origin ORIGIN]
 //! kuri-link-gateway [--dir DIR] pair service NAME (--app APP[/METHOD]]... | --all-apps | --nothing)
@@ -33,6 +33,15 @@
 //! needs a `--relay` as well, or leave `--bind` out: when the address goes
 //! away, as when WiFi drops and its lease lapses, a gateway with no relay to
 //! fall back on loses its endpoint for good, and exits with an error.
+//!
+//! `--address ADDR:PORT` says where else the gateway is reached, which it
+//! cannot see by itself: in a container, the address of the machine and the
+//! port it publishes the gateway's on. Tickets carry it, and so does what the
+//! gateway tells the devices and back ends that are paired. It is taken as it
+//! is, so when the machine's address changes, start the gateway with the new
+//! one; those already paired are told it once they reach the gateway another
+//! way, as through a relay.
+//!
 //! `--relay`, `--port-mapping` and `--local-discovery` work as for
 //! `kuri-link-echo-server`: a relay you run keeps the gateway reachable from
 //! outside, the router can be asked to forward its port, and mDNS announces
@@ -239,7 +248,7 @@ const ACCEPT_RETRY: Duration = Duration::from_secs(1);
 const KEY_HEADERS: [&str; 2] = ["x-iroh-nodeid", "x-iroh-endpoint-id"];
 
 const USAGE: &str = "usage: kuri-link-gateway [--dir DIR] [--port PORT] [--bind ADDR] \
-                     [--relay URL]... [--port-mapping] [--local-discovery] \
+                     [--address ADDR:PORT]... [--relay URL]... [--port-mapping] [--local-discovery] \
                      [--relay-access ADDR] [--serve-relay ADDR]\n       \
                      kuri-link-gateway [--dir DIR] pair phone|browser \
                      (--app APP[/METHOD]... | --all-apps | --nothing) [--person NAME [--adult | --owner]] \
@@ -264,6 +273,7 @@ async fn main() {
 struct Options {
     port: Option<u16>,
     bind: Option<IpAddr>,
+    addresses: Vec<SocketAddr>,
     relays: Vec<RelayUrl>,
     port_mapping: bool,
     local_discovery: bool,
@@ -325,6 +335,9 @@ async fn run() -> Result<(), String> {
             }
             "--port" => options.port = Some(value()?.parse().map_err(|e| format!("--port: {e}"))?),
             "--bind" => options.bind = Some(value()?.parse().map_err(|e| format!("--bind: {e}"))?),
+            "--address" => options
+                .addresses
+                .push(value()?.parse().map_err(|e| format!("--address: {e}"))?),
             "--relay" => options
                 .relays
                 .push(value()?.parse().map_err(|e| format!("--relay: {e}"))?),
@@ -571,6 +584,9 @@ async fn serve(dir: &Path, options: Options) -> Result<(), String> {
         .gateway(gateway.clone());
     if let Some(ip) = options.bind {
         builder = builder.bind_addr(SocketAddr::new(ip, port));
+    }
+    for addr in options.addresses {
+        builder = builder.external_addr(addr);
     }
     let node = builder.bind().await.map_err(|e| e.to_string())?;
     let reach = node.reach(MAPPING_WAIT).await;

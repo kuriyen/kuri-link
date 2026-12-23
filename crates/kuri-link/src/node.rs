@@ -208,6 +208,7 @@ pub struct NodeBuilder {
     relays: Relays,
     bind: Option<SocketAddr>,
     port: Option<u16>,
+    external: Vec<SocketAddr>,
     port_mapping: bool,
     /// The NAT-PMP router to ask instead of the default gateway's.
     #[cfg(test)]
@@ -232,6 +233,7 @@ impl Default for NodeBuilder {
             relays: Relays::None,
             bind: None,
             port: None,
+            external: Vec::new(),
             port_mapping: false,
             #[cfg(test)]
             nat_pmp: None,
@@ -321,6 +323,17 @@ impl NodeBuilder {
     /// above 1024, and keep it with the node's key.
     pub fn port(mut self, port: u16) -> Self {
         self.port = Some(port);
+        self
+    }
+
+    /// An address at which others reach this node, and which it cannot see by
+    /// itself: that of the machine a container publishes the node's port on,
+    /// or one that a person has the router forward. It is listed in
+    /// [`Node::addr`] beside those the node finds, and so in tickets and in
+    /// what a back end's callers are told, and is taken as it is: nothing
+    /// tries it. Call it again for each more.
+    pub fn external_addr(mut self, addr: SocketAddr) -> Self {
+        self.external.push(addr);
         self
     }
 
@@ -611,7 +624,7 @@ impl NodeBuilder {
             Relays::PublicDefault => builder.relay_mode(RelayMode::Default),
         };
         #[cfg(all(target_family = "wasm", target_os = "unknown"))]
-        if self.bind.is_some() || self.port.is_some() {
+        if self.bind.is_some() || self.port.is_some() || !self.external.is_empty() {
             return Err(Error::Bind("a browser binds no socket".into()));
         }
         #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
@@ -640,6 +653,12 @@ impl NodeBuilder {
                     .map_err(bind_error)?;
             }
             (None, None) => {}
+        }
+        for addr in self.external {
+            if addr.ip().is_unspecified() || addr.ip().is_multicast() || addr.port() == 0 {
+                return Err(Error::Bind(format!("{addr} is no address to reach it at")));
+            }
+            builder = builder.external_addr(addr);
         }
         let endpoint = builder
             .bind()
