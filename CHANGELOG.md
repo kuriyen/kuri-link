@@ -23,6 +23,8 @@ published, so an app with a Flutter front end depends on a tag.
 
 ## Unreleased
 
+## 0.9.0 — 2026-12-23
+
 - **A back end's short timeout is its uplink's alone.** A node behind a
   gateway gave up every connection it made after 4 seconds of silence, also
   those to other peers, so a long transfer from a peer that paused broke off.
