@@ -59,7 +59,7 @@ web-sys = { version = "0.3", features = [
 rustls.workspace = true
 
 [dev-dependencies]
-tokio = { workspace = true, features = ["io-util"] }
+tokio = { workspace = true, features = ["io-util", "test-util"] }
 iroh-relay.workspace = true
 rustls.workspace = true
 rcgen.workspace = true

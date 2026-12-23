@@ -742,7 +742,9 @@ mod tests {
         assert_eq!(leases, [LIFETIME.to_string()], "{seen:?}");
     }
 
-    #[tokio::test]
+    // On a clock that goes on whenever nothing else is left to do: it is the
+    // waits that are measured, and not how busy the machine is.
+    #[tokio::test(start_paused = true)]
     async fn no_router_is_known_within_two_seconds() {
         // Bound, never answers.
         let silent = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
