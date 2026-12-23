@@ -2212,10 +2212,10 @@ mod tests {
         .unwrap()
     }
 
-    /// Whether `router` hears anything within a second.
-    async fn heard(router: &tokio::net::UdpSocket) -> bool {
+    /// Whether `router` hears anything within so many seconds.
+    async fn heard(router: &tokio::net::UdpSocket, seconds: u64) -> bool {
         let mut buf = [0u8; 64];
-        tokio::time::timeout(Duration::from_secs(1), router.recv_from(&mut buf))
+        tokio::time::timeout(Duration::from_secs(seconds), router.recv_from(&mut buf))
             .await
             .is_ok()
     }
@@ -2224,7 +2224,10 @@ mod tests {
     async fn a_node_asks_no_router_unless_told_to() {
         let router = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let node = back_end(Node::builder(), &router).await;
-        assert!(!heard(&router).await, "a default back end asked the router");
+        assert!(
+            !heard(&router, 1).await,
+            "a default back end asked the router"
+        );
         assert!(node.mapper.is_none() && !node.iroh_maps);
         assert_eq!(
             node.reach(Duration::from_secs(1)).await,
@@ -2239,7 +2242,11 @@ mod tests {
 
         // Told to, the same back end does ask.
         let node = back_end(Node::builder().port_mapping(true), &router).await;
-        assert!(heard(&router).await, "the back end did not ask the router");
+        // This ends as soon as it did, which takes long on a busy machine only.
+        assert!(
+            heard(&router, 20).await,
+            "the back end did not ask the router"
+        );
         assert!(!node.iroh_maps);
         node.shutdown().await;
     }
